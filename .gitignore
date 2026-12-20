@@ -1,0 +1,38 @@
+# Personal vocabulary, exports and snapshots
+/private/
+/data/
+/backup/
+/backups/
+/archive/
+/exports/
+/.reword-work/
+*.backup
+*.sqlite*
+*.db
+*.db-*
+*.csv
+!tests/fixtures/ReWord-Pilot.csv
+!tests/fixtures/ReWord-Merge-Test.csv
+*.xlsx
+*.zip
+ReWord-*.html
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials*.json
+client_secret*.json
+token*.json
+
+# Local tools and builds
+.DS_Store
+.idea/
+.vscode/
+.venv/
+__pycache__/
+.pytest_cache/
+build/
+dist/
