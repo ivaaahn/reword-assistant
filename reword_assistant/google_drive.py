@@ -1011,6 +1011,14 @@ def _row_counts_for_state(state: WorkspaceState) -> dict[str, int]:
     return {name: 1 + len(sheet_rows[name]) for name in SHEET_NAMES}
 
 
+def _max_row_counts(versions: Sequence[WorkspaceState]) -> dict[str, int]:
+    merged: dict[str, int] = {}
+    for ver in versions:
+        for name, count in _row_counts_for_state(ver).items():
+            merged[name] = max(merged.get(name, 0), count)
+    return merged
+
+
 @dataclass(frozen=True, slots=True)
 class _CommitLogResult:
     """Parsed append-only commit log from Settings!E:J."""
@@ -1032,7 +1040,9 @@ def _parse_commit_log_row(row: list[str]) -> tuple[int, int, str, int, int, str]
         chunk_count = int(row[4])
     except ValueError as exc:
         raise DatabaseRecoveryRequiredError.corrupted() from exc
-    if not claim_id or chunk_count < 1 or chunk_index < 0 or chunk_index >= chunk_count:
+    if not claim_id or base_rev < -1 or target_rev < 0 or target_rev <= base_rev:
+        raise DatabaseRecoveryRequiredError.corrupted()
+    if chunk_count < 1 or chunk_index < 0 or chunk_index >= chunk_count:
         raise DatabaseRecoveryRequiredError.corrupted()
     return base_rev, target_rev, claim_id, chunk_index, chunk_count, row[5]
 
@@ -1066,6 +1076,13 @@ def _collect_commit_claims(
     return claims_order, claim_meta, claim_chunks
 
 
+def _deserialize_for_rev(payload_json: str, target_rev: int) -> WorkspaceState:
+    state = _deserialize_workspace_state(payload_json)
+    if state.revision != target_rev:
+        return replace(state, revision=target_rev)
+    return state
+
+
 def _assemble_commit_log(raw_values: Sequence[JsonValue]) -> _CommitLogResult:
     claims_order, claim_meta, claim_chunks = _collect_commit_claims(raw_values)
     if not claims_order:
@@ -1083,16 +1100,25 @@ def _assemble_commit_log(raw_values: Sequence[JsonValue]) -> _CommitLogResult:
             idx not in chunks_map for idx in range(chunk_count)
         ):
             raise DatabaseRecoveryRequiredError.corrupted()
-        if base_rev == current_rev and target_rev == current_rev + 1:
+        is_genesis = current_rev == -1 and base_rev == -1 and target_rev >= 0
+        is_next = (
+            current_rev >= 0
+            and base_rev == current_rev
+            and target_rev == current_rev + 1
+        )
+        if is_genesis or is_next:
             payload_json = "".join(chunks_map[idx] for idx in range(chunk_count))
-            state = _deserialize_workspace_state(payload_json)
-            if state.revision != target_rev:
-                state = replace(state, revision=target_rev)
+            state = _deserialize_for_rev(payload_json, target_rev)
             current_rev = target_rev
             winners_by_rev[target_rev] = claim_id
             versions.append(state)
 
     if not versions:
+        raise DatabaseRecoveryRequiredError.corrupted()
+    if any(
+        target_rev > current_rev or base_rev > current_rev
+        for base_rev, target_rev, _ in claim_meta.values()
+    ):
         raise DatabaseRecoveryRequiredError.corrupted()
     return _CommitLogResult(
         versions=tuple(versions),
@@ -1102,9 +1128,108 @@ def _assemble_commit_log(raw_values: Sequence[JsonValue]) -> _CommitLogResult:
     )
 
 
+def _try_parse_prefix_row(
+    row_val: JsonValue,
+) -> tuple[int, int, str, int, int, str] | None:
+    if not isinstance(row_val, list) or any(
+        not isinstance(cell, str) for cell in row_val
+    ):
+        raise DatabaseRecoveryRequiredError.corrupted()
+    row = [str(cell) for cell in row_val]
+    if not row or all(not cell for cell in row) or row[0] == "base_rev":
+        return None
+    return _parse_commit_log_row(row)
+
+
+def _assemble_prefix_claim(
+    *,
+    current_rev: int,
+    base_rev: int,
+    target_rev: int,
+    chunks_map: Mapping[int, str],
+    chunk_count: int,
+) -> tuple[bool, int, WorkspaceState | None]:
+    if any(idx not in chunks_map for idx in range(chunk_count)):
+        return False, current_rev, None
+    payload_json = "".join(chunks_map[idx] for idx in range(chunk_count))
+    is_genesis = current_rev == -1 and base_rev == -1 and target_rev >= 0
+    is_next = (
+        current_rev >= 0 and base_rev == current_rev and target_rev == current_rev + 1
+    )
+    if is_genesis or is_next:
+        try:
+            state = _deserialize_for_rev(payload_json, target_rev)
+        except DatabaseRecoveryRequiredError:
+            return False, current_rev, None
+        return True, target_rev, state
+    if target_rev > current_rev or base_rev > current_rev:
+        return False, current_rev, None
+    return True, current_rev, None
+
+
+def _collect_recoverable_prefix(
+    raw_values: Sequence[JsonValue],
+) -> tuple[WorkspaceState, ...]:
+    current_rev = -1
+    versions: list[WorkspaceState] = []
+    claim_meta: dict[str, tuple[int, int, int]] = {}
+    claim_chunks: dict[str, dict[int, str]] = {}
+
+    for row_val in raw_values:
+        try:
+            parsed = _try_parse_prefix_row(row_val)
+        except DatabaseRecoveryRequiredError:
+            break
+        if parsed is None:
+            continue
+        base_rev, target_rev, claim_id, chunk_idx, chunk_count, payload_chunk = parsed
+        if claim_id not in claim_chunks:
+            claim_meta[claim_id] = (base_rev, target_rev, chunk_count)
+            claim_chunks[claim_id] = {}
+        elif claim_meta[claim_id] != (base_rev, target_rev, chunk_count):
+            break
+        if chunk_idx in claim_chunks[claim_id]:
+            break
+        claim_chunks[claim_id][chunk_idx] = payload_chunk
+        chunks_map = claim_chunks[claim_id]
+        if len(chunks_map) < chunk_count:
+            continue
+        ok, current_rev, maybe_state = _assemble_prefix_claim(
+            current_rev=current_rev,
+            base_rev=base_rev,
+            target_rev=target_rev,
+            chunks_map=chunks_map,
+            chunk_count=chunk_count,
+        )
+        if not ok:
+            break
+        if maybe_state is not None:
+            versions.append(maybe_state)
+    return tuple(versions)
+
+
+def _parse_materialized_revision(settings_map: Mapping[str, str]) -> int | None:
+    raw_mat_rev = settings_map.get("state_revision")
+    if raw_mat_rev is None or not raw_mat_rev:
+        return None
+    try:
+        return int(raw_mat_rev)
+    except ValueError as exc:
+        raise DatabaseRecoveryRequiredError.corrupted() from exc
+
+
 def _merge_live_settings_fields(
     base: WorkspaceSettings, settings_map: Mapping[str, str]
 ) -> WorkspaceSettings:
+    live_folder_id = settings_map.get("workspace_folder_id", "")
+    if live_folder_id and live_folder_id != base.folder_id:
+        raise ResourceIntegrityError.id_swapped(_WORKSPACE_FOLDER_NAME)
+    live_db_id = settings_map.get("spreadsheet_id", "")
+    if live_db_id and live_db_id != base.database_id:
+        raise ResourceIntegrityError.id_swapped(_DATABASE_NAME)
+    live_csv_id = settings_map.get("csv_file_id", "")
+    if live_csv_id and live_csv_id != base.csv_file_id:
+        raise ResourceIntegrityError.id_swapped(_CSV_NAME)
     try:
         csv_sync_state = (
             CsvSyncState(settings_map["csv_sync_state"])
@@ -1114,15 +1239,7 @@ def _merge_live_settings_fields(
     except ValueError as exc:
         raise DatabaseRecoveryRequiredError.corrupted() from exc
     csv_hash = settings_map.get("csv_hash", base.last_synced_queue_hash)
-    csv_file_id = settings_map.get("csv_file_id") or base.csv_file_id
-    csv_link = settings_map.get("csv_permanent_url") or base.csv_link
-    return replace(
-        base,
-        csv_sync_state=csv_sync_state,
-        last_synced_queue_hash=csv_hash,
-        csv_file_id=csv_file_id,
-        csv_link=csv_link,
-    )
+    return replace(base, csv_sync_state=csv_sync_state, last_synced_queue_hash=csv_hash)
 
 
 class _GoogleApiClient:
@@ -1350,7 +1467,7 @@ class _GoogleApiClient:
         self.record_row_counts(spreadsheet_id, {"Settings": len(raw_values)})
         return settings
 
-    def sheets_read_commit_log(self, spreadsheet_id: str) -> _CommitLogResult:
+    def sheets_read_commit_log_raw(self, spreadsheet_id: str) -> list[JsonValue]:
         encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
         range_path = urllib.parse.quote(_COMMIT_LOG_RANGE, safe="")
         data = self.send_json(
@@ -1358,41 +1475,62 @@ class _GoogleApiClient:
             f"{_SHEETS_BASE_URL}/{encoded_id}/values/{range_path}",
             resource_label=_DATABASE_NAME,
         )
-        raw_values = expect_array(data.get("values", []), context="values")
-        return _assemble_commit_log(raw_values)
+        return expect_array(data.get("values", []), context="values")
 
-    def sheets_append_commit(
+    def sheets_read_commit_log(self, spreadsheet_id: str) -> _CommitLogResult:
+        return _assemble_commit_log(self.sheets_read_commit_log_raw(spreadsheet_id))
+
+    def sheets_read_sheet_row_counts(self, spreadsheet_id: str) -> dict[str, int]:
+        encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
+        counts: dict[str, int] = {}
+        for name in SHEET_NAMES:
+            range_path = urllib.parse.quote(f"{name}!A:A", safe="")
+            data = self.send_json(
+                "GET",
+                f"{_SHEETS_BASE_URL}/{encoded_id}/values/{range_path}",
+                resource_label=_DATABASE_NAME,
+            )
+            counts[name] = len(expect_array(data.get("values", []), context="values"))
+        self.record_row_counts(spreadsheet_id, counts)
+        return counts
+
+    @staticmethod
+    def _build_commit_log_rows(
+        commits: Sequence[tuple[int, int, str, WorkspaceState]],
+    ) -> list[list[str]]:
+        rows: list[list[str]] = []
+        for base_rev, target_rev, claim_id, state in commits:
+            serialized = _serialize_workspace_state(state)
+            chunks = (
+                [
+                    serialized[idx : idx + _STATE_CHUNK_LIMIT]
+                    for idx in range(0, len(serialized), _STATE_CHUNK_LIMIT)
+                ]
+                if serialized
+                else [""]
+            )
+            chunk_count = len(chunks)
+            rows.extend(
+                [
+                    str(base_rev),
+                    str(target_rev),
+                    claim_id,
+                    str(idx),
+                    str(chunk_count),
+                    chunk,
+                ]
+                for idx, chunk in enumerate(chunks)
+            )
+        return rows
+
+    def sheets_append_commits(
         self,
         spreadsheet_id: str,
-        *,
-        base_rev: int,
-        target_rev: int,
-        claim_id: str,
-        state: WorkspaceState,
+        commits: Sequence[tuple[int, int, str, WorkspaceState]],
     ) -> None:
         encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
         range_path = urllib.parse.quote(_COMMIT_LOG_RANGE, safe="")
-        serialized = _serialize_workspace_state(state)
-        chunks = (
-            [
-                serialized[idx : idx + _STATE_CHUNK_LIMIT]
-                for idx in range(0, len(serialized), _STATE_CHUNK_LIMIT)
-            ]
-            if serialized
-            else [""]
-        )
-        chunk_count = len(chunks)
-        rows = [
-            [
-                str(base_rev),
-                str(target_rev),
-                claim_id,
-                str(idx),
-                str(chunk_count),
-                chunk,
-            ]
-            for idx, chunk in enumerate(chunks)
-        ]
+        rows = self._build_commit_log_rows(commits)
         params = urllib.parse.urlencode({
             "valueInputOption": "RAW",
             "insertDataOption": "INSERT_ROWS",
@@ -1439,15 +1577,39 @@ class _GoogleApiClient:
                 merged_prev[name] = max(merged_prev.get(name, 0), count)
         return merged_prev
 
-    def sheets_materialize_state(
+    def _settings_rows_with_pending(
+        self,
+        spreadsheet_id: str,
+        base_settings_rows: Sequence[dict[str, str]],
+        *,
+        pending_disambiguation: tuple[str, ...] | None,
+    ) -> list[dict[str, str]]:
+        existing = self.sheets_read_settings(spreadsheet_id)
+        if pending_disambiguation is None:
+            pending_value = existing.get("pending_disambiguation_export_ids", "")
+        else:
+            pending_value = "|".join(item for item in pending_disambiguation if item)
+        rows = list(base_settings_rows)
+        if pending_value:
+            updated_at = rows[0]["updated_at"] if rows else ""
+            rows.append({
+                "setting_key": "pending_disambiguation_export_ids",
+                "setting_value": pending_value,
+                "updated_at": updated_at,
+            })
+        return rows
+
+    def _build_materialize_value_ranges(
         self,
         spreadsheet_id: str,
         state: WorkspaceState,
         *,
-        previous_row_counts: Mapping[str, int] | None = None,
-    ) -> None:
-        encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
+        previous_row_counts: Mapping[str, int] | None,
+    ) -> tuple[list[dict[str, object]], dict[str, int]]:
         sheet_rows = build_sheet_rows(state)
+        sheet_rows["Settings"] = self._settings_rows_with_pending(
+            spreadsheet_id, sheet_rows["Settings"], pending_disambiguation=None
+        )
         merged_prev = self._merged_prev_counts(spreadsheet_id, previous_row_counts)
         value_ranges: list[dict[str, object]] = []
         new_row_counts: dict[str, int] = {}
@@ -1457,7 +1619,54 @@ class _GoogleApiClient:
             )
             value_ranges.append(vr)
             new_row_counts[name] = actual_rows
+        return value_ranges, new_row_counts
 
+    def sheets_materialize_state(
+        self,
+        spreadsheet_id: str,
+        state: WorkspaceState,
+        *,
+        previous_row_counts: Mapping[str, int] | None = None,
+    ) -> None:
+        encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
+        value_ranges, new_row_counts = self._build_materialize_value_ranges(
+            spreadsheet_id, state, previous_row_counts=previous_row_counts
+        )
+        payload: dict[str, object] = {"valueInputOption": "RAW", "data": value_ranges}
+        self.send_json(
+            "POST",
+            f"{_SHEETS_BASE_URL}/{encoded_id}/values:batchUpdate",
+            payload=payload,
+            resource_label=_DATABASE_NAME,
+        )
+        with self._row_counts_lock:
+            self._sheet_row_counts[spreadsheet_id] = new_row_counts
+
+    def sheets_repair_commit_log_and_materialize(
+        self,
+        spreadsheet_id: str,
+        *,
+        claim_id: str,
+        state: WorkspaceState,
+        existing_log_rows: int,
+        previous_row_counts: Mapping[str, int] | None,
+    ) -> None:
+        encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
+        value_ranges, new_row_counts = self._build_materialize_value_ranges(
+            spreadsheet_id, state, previous_row_counts=previous_row_counts
+        )
+        log_rows = self._build_commit_log_rows([(-1, state.revision, claim_id, state)])
+        if existing_log_rows > len(log_rows):
+            blank = [""] * _COMMIT_LOG_COLS
+            log_rows.extend(
+                list(blank) for _ in range(existing_log_rows - len(log_rows))
+            )
+        log_vr: dict[str, object] = {
+            "range": f"Settings!E1:J{len(log_rows)}",
+            "majorDimension": "ROWS",
+            "values": log_rows,
+        }
+        value_ranges.append(log_vr)
         payload: dict[str, object] = {"valueInputOption": "RAW", "data": value_ranges}
         self.send_json(
             "POST",
@@ -1469,13 +1678,22 @@ class _GoogleApiClient:
             self._sheet_row_counts[spreadsheet_id] = new_row_counts
 
     def sheets_write_settings_rows(
-        self, spreadsheet_id: str, state: WorkspaceState
+        self,
+        spreadsheet_id: str,
+        state: WorkspaceState,
+        *,
+        pending_disambiguation: tuple[str, ...] | None = None,
     ) -> None:
         encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
         sheet_rows = build_sheet_rows(state)
+        settings_rows = self._settings_rows_with_pending(
+            spreadsheet_id,
+            sheet_rows["Settings"],
+            pending_disambiguation=pending_disambiguation,
+        )
         merged_prev = self._merged_prev_counts(spreadsheet_id, None)
         vr, actual_rows = self._build_sheet_value_range(
-            "Settings", sheet_rows["Settings"], merged_prev
+            "Settings", settings_rows, merged_prev
         )
         payload: dict[str, object] = {"valueInputOption": "RAW", "data": [vr]}
         self.send_json(
@@ -1509,7 +1727,7 @@ def _extract_serialized_state(settings_map: Mapping[str, str]) -> str | None:
     return "".join(parts)
 
 
-class GoogleDriveSheetsBackend:
+class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
     """Real stdlib Google Drive API v3 + Google Sheets API v4 backend."""
 
     def __init__(
@@ -1701,12 +1919,15 @@ class GoogleDriveSheetsBackend:
                 or "csv_sync_state" not in settings_map
             ):
                 raise DatabaseRecoveryRequiredError.corrupted()
+            mat_rev = _parse_materialized_revision(settings_map)
+            if mat_rev is not None and mat_rev > log.latest_rev:
+                raise DatabaseRecoveryRequiredError.corrupted()
             tip = log.versions[-1]
             merged = replace(
                 tip, settings=_merge_live_settings_fields(tip.settings, settings_map)
             )
             versions = (*log.versions[:-1], merged)
-            self._api.record_row_counts(spreadsheet_id, _row_counts_for_state(merged))
+            self._api.record_row_counts(spreadsheet_id, _max_row_counts(versions))
             return (
                 _CommitLogResult(
                     versions=versions,
@@ -1720,6 +1941,16 @@ class GoogleDriveSheetsBackend:
         serialized = _extract_serialized_state(settings_map)
         if serialized is not None:
             legacy = _deserialize_workspace_state(serialized)
+            mat_rev = _parse_materialized_revision(settings_map)
+            if mat_rev is not None:
+                if mat_rev < legacy.revision:
+                    raise DatabaseRecoveryRequiredError.corrupted()
+                if mat_rev > legacy.revision:
+                    legacy = replace(legacy, revision=mat_rev)
+            legacy = replace(
+                legacy,
+                settings=_merge_live_settings_fields(legacy.settings, settings_map),
+            )
             self._api.record_row_counts(spreadsheet_id, _row_counts_for_state(legacy))
             return (
                 _CommitLogResult(
@@ -1732,8 +1963,20 @@ class GoogleDriveSheetsBackend:
             )
         return None, settings_map
 
+    def _validate_discovered_database(
+        self, db_meta: _DriveFileMeta, state: WorkspaceState, *, folder_id: str
+    ) -> None:
+        if state.settings.database_id != db_meta.file_id:
+            raise ResourceIntegrityError.id_swapped(_DATABASE_NAME)
+        if self._settings is not None and self._settings.database_id != db_meta.file_id:
+            raise ResourceIntegrityError.id_swapped(_DATABASE_NAME)
+        if state.settings.folder_id != folder_id:
+            raise ResourceIntegrityError.id_swapped(_DATABASE_NAME)
+        if state.settings.folder_owner != db_meta.owner:
+            raise ResourceIntegrityError.owner_changed(_DATABASE_NAME)
+
     def _discover_named_database(
-        self, *, named: Sequence[_DriveFileMeta], owner: str | None
+        self, *, named: Sequence[_DriveFileMeta], folder_id: str, owner: str | None
     ) -> tuple[_DriveFileMeta, WorkspaceState]:
         if len(named) > 1:
             raise AmbiguousWorkspaceError.multiple_resources(_DATABASE_NAME)
@@ -1743,7 +1986,9 @@ class GoogleDriveSheetsBackend:
         log, _ = self._read_remote_log_and_settings(db_meta.file_id)
         if log is None or not log.versions:
             raise DatabaseRecoveryRequiredError.corrupted()
-        return db_meta, log.versions[-1]
+        state = log.versions[-1]
+        self._validate_discovered_database(db_meta, state, folder_id=folder_id)
+        return db_meta, state
 
     def _read_matching_renamed_database(
         self, candidate: _DriveFileMeta, *, folder_id: str, owner: str | None
@@ -1765,7 +2010,9 @@ class GoogleDriveSheetsBackend:
         log, _ = self._read_remote_log_and_settings(candidate.file_id)
         if log is None or not log.versions:
             raise DatabaseRecoveryRequiredError.corrupted()
-        return candidate, log.versions[-1]
+        state = log.versions[-1]
+        self._validate_discovered_database(candidate, state, folder_id=folder_id)
+        return candidate, state
 
     def _discover_database_spreadsheet(
         self, *, folder_id: str, owner: str | None, children: Sequence[_DriveFileMeta]
@@ -1780,7 +2027,9 @@ class GoogleDriveSheetsBackend:
 
         named = [item for item in spreadsheets if item.name == _DATABASE_NAME]
         if named:
-            return self._discover_named_database(named=named, owner=owner)
+            return self._discover_named_database(
+                named=named, folder_id=folder_id, owner=owner
+            )
 
         matches = [
             found
@@ -1870,17 +2119,38 @@ class GoogleDriveSheetsBackend:
             )
         return created, True
 
-    def _load_state_unlocked(self) -> WorkspaceState:
+    def _heal_materialized_sheets_if_needed(
+        self,
+        spreadsheet_id: str,
+        log: _CommitLogResult,
+        settings_map: Mapping[str, str],
+    ) -> None:
+        if not log.had_rows or not log.versions:
+            return
+        mat_rev = _parse_materialized_revision(settings_map)
+        materialized_rev = mat_rev if mat_rev is not None else -1
+        if log.latest_rev > materialized_rev:
+            self._api.sheets_materialize_state(
+                spreadsheet_id,
+                log.versions[-1],
+                previous_row_counts=_max_row_counts(log.versions),
+            )
+
+    def _load_state_unlocked(self, *, heal: bool = False) -> WorkspaceState:
         settings = self._require_settings()
-        log, _ = self._read_remote_log_and_settings(settings.database_id)
+        log, settings_map = self._read_remote_log_and_settings(settings.database_id)
         if log is None or not log.versions:
             raise DatabaseRecoveryRequiredError.corrupted()
+        if heal:
+            self._heal_materialized_sheets_if_needed(
+                settings.database_id, log, settings_map
+            )
         return log.versions[-1]
 
     def _persist_settings_in_place(
         self, new_settings: WorkspaceSettings
     ) -> WorkspaceState:
-        current = self._load_state_unlocked()
+        current = self._load_state_unlocked(heal=True)
         updated = replace(current, settings=new_settings)
         self._api.sheets_write_settings_rows(new_settings.database_id, updated)
         self._settings = new_settings
@@ -1938,21 +2208,20 @@ class GoogleDriveSheetsBackend:
             children=tuple(children_by_id.values()),
         )
 
-    def _ensure_no_orphaned_csv_when_db_missing(
-        self, children: Sequence[_DriveFileMeta]
+    @staticmethod
+    def _ensure_no_orphaned_workspace_artifacts_when_db_missing(
+        children: Sequence[_DriveFileMeta],
     ) -> None:
         for child in children:
-            if not child.trashed and (
-                child.mime_type == _CSV_MIME or child.name == _CSV_NAME
-            ):
-                try:
-                    existing_csv = self._api.drive_download_media(
-                        child.file_id, resource_label=child.name
-                    )
-                except WorkspaceError:
-                    existing_csv = b""
-                if existing_csv.strip():
-                    raise DatabaseRecoveryRequiredError.missing()
+            if child.trashed:
+                continue
+            is_csv = child.mime_type == _CSV_MIME or child.name == _CSV_NAME
+            is_sub_folder = child.mime_type == _FOLDER_MIME and child.name in {
+                _BACKUP_FOLDER_NAME,
+                _ARCHIVE_FOLDER_NAME,
+            }
+            if is_csv or is_sub_folder:
+                raise DatabaseRecoveryRequiredError.missing()
 
     def _resolve_workspace_children(
         self, *, folder_id: str, owner: str
@@ -1965,7 +2234,7 @@ class GoogleDriveSheetsBackend:
         known_settings = discovered[1].settings if discovered is not None else None
 
         if discovered is None:
-            self._ensure_no_orphaned_csv_when_db_missing(children)
+            self._ensure_no_orphaned_workspace_artifacts_when_db_missing(children)
 
         resolved: dict[str, _DriveFileMeta] = {}
         created_flags: dict[str, bool] = {}
@@ -2070,7 +2339,7 @@ class GoogleDriveSheetsBackend:
                 db_created=child_created_flags[_DATABASE_NAME],
             )
             csv_verified = self._verify_or_sync_csv_during_setup(state)
-            final_state = self._load_state_unlocked()
+            final_state = self._load_state_unlocked(heal=True)
             return WorkspaceSetupResult(
                 settings=final_state.settings,
                 created_resources=tuple(created),
@@ -2117,12 +2386,8 @@ class GoogleDriveSheetsBackend:
     ) -> _CommitLogResult:
         committed = replace(state, revision=target_rev)
         claim_id = f"claim-{uuid4().hex[:12]}"
-        self._api.sheets_append_commit(
-            spreadsheet_id,
-            base_rev=base_rev,
-            target_rev=target_rev,
-            claim_id=claim_id,
-            state=committed,
+        self._api.sheets_append_commits(
+            spreadsheet_id, [(base_rev, target_rev, claim_id, committed)]
         )
         post_log = self._api.sheets_read_commit_log(spreadsheet_id)
         if post_log.winners_by_rev.get(target_rev) != claim_id:
@@ -2135,11 +2400,11 @@ class GoogleDriveSheetsBackend:
         self, *, db_id: str, settings: WorkspaceSettings, db_created: bool
     ) -> WorkspaceState:
         if not db_created:
-            log, _ = self._read_remote_log_and_settings(db_id)
+            log, settings_map = self._read_remote_log_and_settings(db_id)
             if log is None or not log.versions:
                 raise DatabaseRecoveryRequiredError.corrupted()
             loaded = log.versions[-1]
-            prev_counts = _row_counts_for_state(loaded)
+            prev_counts = _max_row_counts(log.versions)
             merged_settings = replace(
                 loaded.settings,
                 folder_id=settings.folder_id,
@@ -2164,6 +2429,7 @@ class GoogleDriveSheetsBackend:
                 self._settings = final_log.versions[-1].settings
                 self._version_history = list(final_log.versions)
                 return final_log.versions[-1]
+            self._heal_materialized_sheets_if_needed(db_id, log, settings_map)
             self._settings = state.settings
             self._version_history = list(log.versions)
             return state
@@ -2183,21 +2449,89 @@ class GoogleDriveSheetsBackend:
     def load_state(self) -> WorkspaceState:
         with self._lock:
             self.verify_resource_guards()
-            return self._load_state_unlocked()
+            return self._load_state_unlocked(heal=True)
+
+    def load_pending_disambiguation(self) -> tuple[str, ...]:
+        with self._lock:
+            if self._settings is None:
+                return ()
+            self._require_available()
+            settings_map = self._api.sheets_read_settings(self._settings.database_id)
+            raw = settings_map.get("pending_disambiguation_export_ids", "")
+            if not raw:
+                return ()
+            return tuple(part for part in raw.split("|") if part)
+
+    def save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None:
+        with self._lock:
+            cleaned = tuple(item for item in export_ids if item)
+            if self._settings is None:
+                if not cleaned:
+                    return
+                raise DatabaseRecoveryRequiredError.uninitialized()
+            self._require_available()
+            state = self._load_state_unlocked(heal=True)
+            self._api.sheets_write_settings_rows(
+                state.settings.database_id, state, pending_disambiguation=cleaned
+            )
+
+    def _discover_uninitialized_db_id(self) -> str | None:
+        try:
+            folder = self._find_existing_root_folder(
+                owner=None, preferred_folder_id=None
+            )
+            if folder is None:
+                return None
+            children = self._api.drive_list(
+                f"'{folder.file_id}' in parents and trashed = false"
+            )
+        except WorkspaceError:
+            return None
+        spreadsheets = [
+            item
+            for item in children
+            if not item.trashed and item.mime_type == _SPREADSHEET_MIME
+        ]
+        named = [item for item in spreadsheets if item.name == _DATABASE_NAME]
+        if len(named) == 1:
+            return named[0].file_id
+        for candidate in spreadsheets:
+            try:
+                settings_map = self._api.sheets_read_settings(candidate.file_id)
+            except WorkspaceError:
+                continue
+            if settings_map.get("workspace_folder_id") == folder.file_id:
+                return candidate.file_id
+        return None
+
+    def _read_recoverable_prefix_from_remote(
+        self, database_id: str
+    ) -> tuple[WorkspaceState, ...]:
+        try:
+            raw_values = self._api.sheets_read_commit_log_raw(database_id)
+        except DatabaseRecoveryRequiredError:
+            return ()
+        return _collect_recoverable_prefix(raw_values)
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]:
         with self._lock:
             self._require_available()
-            if self._settings is not None and not self.faults.database_corrupted:
+            database_id = (
+                self._settings.database_id
+                if self._settings is not None
+                else self._discover_uninitialized_db_id()
+            )
+            if database_id is not None and not self.faults.database_corrupted:
                 try:
-                    log, _ = self._read_remote_log_and_settings(
-                        self._settings.database_id
-                    )
+                    log, _ = self._read_remote_log_and_settings(database_id)
                 except DatabaseRecoveryRequiredError:
                     log = None
                 if log is not None and log.versions:
                     self._version_history = list(log.versions)
                     return log.versions
+                prefix = self._read_recoverable_prefix_from_remote(database_id)
+                if len(prefix) > len(self._version_history):
+                    return prefix
             return tuple(self._version_history)
 
     def commit_state(
@@ -2209,10 +2543,13 @@ class GoogleDriveSheetsBackend:
         with self._lock:
             self.verify_resource_guards()
             settings = self._require_settings()
-            log, _ = self._read_remote_log_and_settings(settings.database_id)
+            log, settings_map = self._read_remote_log_and_settings(settings.database_id)
             if log is None or not log.versions:
                 raise DatabaseRecoveryRequiredError.corrupted()
 
+            self._heal_materialized_sheets_if_needed(
+                settings.database_id, log, settings_map
+            )
             remote_revision = log.latest_rev
             expected = (
                 state.revision if expected_revision is None else expected_revision
@@ -2220,15 +2557,36 @@ class GoogleDriveSheetsBackend:
             if expected != remote_revision:
                 raise OptimisticLockError.conflict(expected, remote_revision)
 
-            prev_counts = _row_counts_for_state(log.versions[-1])
-            final_log = self._append_and_materialize_commit(
-                spreadsheet_id=settings.database_id,
-                base_rev=expected,
-                target_rev=expected + 1,
-                state=state,
-                previous_row_counts=prev_counts,
-            )
-            committed = replace(state, revision=expected + 1)
+            prev_counts = _max_row_counts(log.versions)
+            if not log.had_rows:
+                legacy = log.versions[-1]
+                committed = replace(state, revision=expected + 1)
+                seed_id = f"seed-{uuid4().hex[:12]}"
+                claim_id = f"claim-{uuid4().hex[:12]}"
+                self._api.sheets_append_commits(
+                    settings.database_id,
+                    [
+                        (-1, expected, seed_id, legacy),
+                        (expected, expected + 1, claim_id, committed),
+                    ],
+                )
+                post_log = self._api.sheets_read_commit_log(settings.database_id)
+                if post_log.winners_by_rev.get(expected + 1) != claim_id:
+                    raise OptimisticLockError.conflict(
+                        max(0, expected), post_log.latest_rev
+                    )
+                final_log = self._materialize_latest_chain(
+                    settings.database_id, post_log, previous_row_counts=prev_counts
+                )
+            else:
+                final_log = self._append_and_materialize_commit(
+                    spreadsheet_id=settings.database_id,
+                    base_rev=expected,
+                    target_rev=expected + 1,
+                    state=state,
+                    previous_row_counts=prev_counts,
+                )
+                committed = replace(state, revision=expected + 1)
             self._settings = committed.settings
             self._version_history = list(final_log.versions)
             if self.faults.fail_after_state_commit:
@@ -2243,7 +2601,7 @@ class GoogleDriveSheetsBackend:
     def write_csv(self, csv_text: str, *, queue_revision: int) -> str:
         with self._lock:
             self.verify_resource_guards()
-            state = self._load_state_unlocked()
+            state = self._load_state_unlocked(heal=True)
             csv_meta = self._api.drive_get_meta(
                 state.settings.csv_file_id,
                 allow_not_found=True,
@@ -2347,13 +2705,21 @@ class GoogleDriveSheetsBackend:
                     parent_id=state.settings.folder_id,
                     content=b"",
                 )
-                self._persist_settings_in_place(
-                    replace(
-                        state.settings,
-                        csv_file_id=created.file_id,
-                        csv_link=_make_csv_link(created.file_id),
-                    )
+                new_settings = replace(
+                    state.settings,
+                    csv_file_id=created.file_id,
+                    csv_link=_make_csv_link(created.file_id),
                 )
+                previous_settings = self._settings
+                self._settings = new_settings
+                try:
+                    self.commit_state(
+                        replace(state, settings=new_settings),
+                        expected_revision=state.revision,
+                    )
+                except Exception:
+                    self._settings = previous_settings
+                    raise
                 link_changed = True
             elif csv_meta.trashed:
                 self._api.drive_patch_metadata(
@@ -2363,20 +2729,59 @@ class GoogleDriveSheetsBackend:
             link = self.rebuild_csv()
             return link, link_changed
 
+    def _collect_repair_row_counts(
+        self, database_id: str, states: Sequence[WorkspaceState]
+    ) -> dict[str, int]:
+        merged = _max_row_counts([*states, *self._version_history])
+        try:
+            live_counts = self._api.sheets_read_sheet_row_counts(database_id)
+        except WorkspaceError:
+            return merged
+        for name, count in live_counts.items():
+            merged[name] = max(merged.get(name, 0), count)
+        return merged
+
     def _read_restore_log_info(
         self, database_id: str
-    ) -> tuple[dict[str, int] | None, int]:
+    ) -> tuple[dict[str, int] | None, int, bool, int, int]:
         try:
-            log = self._api.sheets_read_commit_log(database_id)
+            raw_values = self._api.sheets_read_commit_log_raw(database_id)
+            settings_map = self._api.sheets_read_settings(database_id)
         except WorkspaceError:
-            return None, -1
+            return None, -1, False, 0, -1
+
+        existing_log_rows = len(raw_values)
+        try:
+            log = _assemble_commit_log(raw_values)
+            mat_rev = _parse_materialized_revision(settings_map)
+        except DatabaseRecoveryRequiredError:
+            prefix = _collect_recoverable_prefix(raw_values)
+            prev_counts = self._collect_repair_row_counts(database_id, prefix)
+            prefix_rev = prefix[-1].revision if prefix else -1
+            return prev_counts, -1, True, existing_log_rows, prefix_rev
+
         if not log.versions:
-            return None, -1
-        return _row_counts_for_state(log.versions[-1]), log.latest_rev
+            return None, -1, False, existing_log_rows, -1
+        if mat_rev is not None and mat_rev > log.latest_rev:
+            prev_counts = self._collect_repair_row_counts(database_id, log.versions)
+            return (
+                prev_counts,
+                -1,
+                True,
+                existing_log_rows,
+                max(log.latest_rev, mat_rev),
+            )
+        return (
+            _max_row_counts(log.versions),
+            log.latest_rev,
+            False,
+            existing_log_rows,
+            log.latest_rev,
+        )
 
     def _verify_restore_targets(
         self, target: WorkspaceState
-    ) -> tuple[_DriveFileMeta | None, dict[str, int] | None, int]:
+    ) -> tuple[_DriveFileMeta | None, dict[str, int] | None, int, bool, int, int]:
         self._check_root_folder_id_swap(target.settings.folder_id)
         folder_meta = self._api.drive_get_meta(
             target.settings.folder_id,
@@ -2406,16 +2811,23 @@ class GoogleDriveSheetsBackend:
             resource_label=_DATABASE_NAME,
         )
         if db_meta is None:
-            return None, None, -1
+            return None, None, -1, False, 0, -1
         if db_meta.owner != target.settings.folder_owner:
             raise ResourceIntegrityError.owner_changed(_DATABASE_NAME)
         if target.settings.folder_id not in db_meta.parents:
             raise ResourceIntegrityError.moved_outside_workspace(_DATABASE_NAME)
 
-        prev_counts, latest_rev = self._read_restore_log_info(
-            target.settings.database_id
+        prev_counts, latest_rev, log_corrupted, existing_log_rows, prefix_rev = (
+            self._read_restore_log_info(target.settings.database_id)
         )
-        return db_meta, prev_counts, latest_rev
+        return (
+            db_meta,
+            prev_counts,
+            latest_rev,
+            log_corrupted,
+            existing_log_rows,
+            prefix_rev,
+        )
 
     def _csv_sync_state_for_restored(self, target: WorkspaceState) -> CsvSyncState:
         expected_csv = _serialize_queue(target)
@@ -2447,7 +2859,14 @@ class GoogleDriveSheetsBackend:
             except IndexError as exc:
                 raise DatabaseRecoveryRequiredError.no_version(version_index) from exc
 
-            db_meta, prev_counts, latest_rev = self._verify_restore_targets(target)
+            (
+                db_meta,
+                prev_counts,
+                latest_rev,
+                log_corrupted,
+                existing_log_rows,
+                prefix_rev,
+            ) = self._verify_restore_targets(target)
             db_id = target.settings.database_id
             if db_meta is None:
                 recreated = self._api.drive_create_metadata(
@@ -2464,6 +2883,27 @@ class GoogleDriveSheetsBackend:
             self.faults.database_corrupted = False
             self._api.sheets_ensure_tabs(db_id)
             sync_state = self._csv_sync_state_for_restored(target)
+            if log_corrupted:
+                new_rev = max(target.revision, prefix_rev, 0) + 1
+                restored = replace(
+                    target,
+                    settings=replace(
+                        target.settings, database_id=db_id, csv_sync_state=sync_state
+                    ),
+                    revision=new_rev,
+                )
+                claim_id = f"claim-{uuid4().hex[:12]}"
+                self._api.sheets_repair_commit_log_and_materialize(
+                    db_id,
+                    claim_id=claim_id,
+                    state=restored,
+                    existing_log_rows=existing_log_rows,
+                    previous_row_counts=prev_counts,
+                )
+                self._settings = restored.settings
+                self._version_history = [restored]
+                return restored
+
             new_rev = latest_rev + 1
             restored = replace(
                 target,

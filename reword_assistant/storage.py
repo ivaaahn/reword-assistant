@@ -295,6 +295,10 @@ class DriveBackend(Protocol):
 
     def load_state(self) -> WorkspaceState: ...
 
+    def load_pending_disambiguation(self) -> tuple[str, ...]: ...
+
+    def save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None: ...
+
     def list_database_versions(self) -> tuple[WorkspaceState, ...]: ...
 
     def commit_state(
@@ -676,6 +680,7 @@ def _settings_rows(state: WorkspaceState) -> list[dict[str, str]]:
         ("verified_backups_json", json.dumps(backup_ids, ensure_ascii=False)),
         ("reword_flags_verified", json.dumps(verified_flags, ensure_ascii=False)),
         ("schema_version", settings.schema_version),
+        ("state_revision", str(state.revision)),
     )
     return [
         {"setting_key": key, "setting_value": value, "updated_at": updated_at}
@@ -729,6 +734,7 @@ class _InMemoryStorageBase:
         self._state: WorkspaceState | None = None
         self._version_history: list[WorkspaceState] = []
         self._pending_delayed_csv: tuple[str, int] | None = None
+        self._pending_disambiguation_export_ids: tuple[str, ...] = ()
         self._id_counter = 0
 
     def set_before_commit_hook(
@@ -1171,6 +1177,16 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
         with self._lock:
             self.verify_resource_guards()
             return self._require_state()
+
+    def load_pending_disambiguation(self) -> tuple[str, ...]:
+        with self._lock:
+            return self._pending_disambiguation_export_ids
+
+    def save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None:
+        with self._lock:
+            self._pending_disambiguation_export_ids = tuple(
+                item for item in export_ids if item
+            )
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]:
         with self._lock:

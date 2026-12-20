@@ -900,3 +900,14 @@ def test_f12_cards_sheet_never_leaks_chat_id_from_contexts() -> None:
     assert notes_meta["extra_contexts"] == [
         {"topic": "release sync", "phrase": "Let's wrap up the call."}
     ]
+
+
+def test_in_memory_pending_disambiguation_round_trip() -> None:
+    backend = InMemoryDriveBackend()
+    assert backend.load_pending_disambiguation() == ()
+
+    backend.save_pending_disambiguation(("exp-1", "exp-2"))
+    assert backend.load_pending_disambiguation() == ("exp-1", "exp-2")
+
+    backend.save_pending_disambiguation(())
+    assert backend.load_pending_disambiguation() == ()

@@ -2844,3 +2844,174 @@ def test_p0_6_all_relative_replies_invalidate_when_new_card_arrives(
     assert [c.current_version.payload.study_form for c in chat1.get_queue()] == [
         "to double-check"
     ]
+
+
+def test_p0_5_single_export_guards_and_idempotent_confirm() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-s2-add1",
+        now=_NOW,
+    )
+    exp1 = backend.load_state().exports[0]
+    assert len(assistant.get_queue()) == 1
+
+    non_confirm_phrases = (
+        "Я импортировал?",
+        "Уже импортировал?",
+        "Импортировал ли я карточки",
+        "Импортировал 0 из 1",
+        "Импортировал ноль из двух",
+        "Импортировал ни одной карточки",
+        "Импортировал 0",
+        f"Сохранил ссылку на {exp1.export_id}",
+        f"Скачал {exp1.export_id}",
+        f"Открыл {exp1.export_id}",
+        f"Скопировал {exp1.export_id}",
+        f"Отправил {exp1.export_id}",
+        f"Поделился {exp1.export_id}",
+        exp1.export_id,
+    )
+    for phrase in non_confirm_phrases:
+        resp = assistant.handle_message(phrase, now=_NOW + timedelta(minutes=1))
+        assert resp.wrote_state is False, phrase
+        assert len(assistant.get_queue()) == 1, phrase
+        assert len(parse_cards(backend.read_csv())) == 1, phrase
+
+    # Explicit confirmation on single-export queue confirms 1, and repeat is a no-op.
+    confirmed = assistant.handle_message(
+        "Импортировал", operation_id="op-s2-conf", now=_NOW + timedelta(minutes=2)
+    )
+    assert confirmed.wrote_state is True
+    assert confirmed.queue_size == 0
+    assert assistant.get_queue() == ()
+    assert not backend.read_csv()
+
+    repeat = assistant.handle_message(
+        "Импортировал", operation_id="op-s2-repeat", now=_NOW + timedelta(minutes=3)
+    )
+    assert repeat.wrote_state is False
+    assert repeat.queue_size == 0
+    assert assistant.get_queue() == ()
+
+
+def test_p0_5_non_confirmation_verbs_rejected_even_while_awaiting_disambiguation() -> (
+    None
+):
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p05v-1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p05v-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exports = backend.load_state().exports
+    exp1 = next(e for e in exports if len(e.items) == 1)
+    exp2 = next(e for e in exports if len(e.items) == _TWO)
+
+    ask = assistant.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask.needs_clarification is True
+    assert backend.load_pending_disambiguation() == (exp1.export_id, exp2.export_id)
+
+    for phrase in (
+        f"Сохранил ссылку на {exp2.export_id}",
+        f"Скачал {exp1.export_id}",
+        f"Открыл {exp2.export_id}",
+        f"Скопировал {exp1.export_id}",
+        f"Отправил {exp1.export_id}",
+        f"Поделился {exp1.export_id}",
+    ):
+        resp = assistant.handle_message(phrase, now=_NOW + timedelta(minutes=3))
+        assert resp.wrote_state is False, phrase
+        assert len(assistant.get_queue()) == _TWO, phrase
+
+    # Bare export ID reply while awaiting disambiguation confirms ONLY exp1.
+    bare_reply = assistant.handle_message(
+        f"выгрузку {exp1.export_id}",
+        operation_id="op-p05v-bare",
+        now=_NOW + timedelta(minutes=4),
+    )
+    assert bare_reply.wrote_state is True
+    assert bare_reply.queue_size == 1
+    assert [c.current_version.payload.study_form for c in assistant.get_queue()] == [
+        "to wrap up"
+    ]
+    assert backend.load_pending_disambiguation() == ()
+
+
+def test_p0_6_cross_cli_disambiguation_persists_across_fresh_instances() -> None:
+    backend = InMemoryDriveBackend()
+
+    # Instance 1 sets up, adds card 1 and card 2, and asks "Импортировал" -> 1 vs 2.
+    cli_inst1 = ReWordAssistant(backend, chat_id="cli-1", owner=_OWNER)
+    cli_inst1.setup(now=_NOW)
+    cli_inst1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-cli-c1",
+        now=_NOW,
+    )
+    cli_inst1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-cli-c2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    # Without prior disambiguation, bare relative replies are a no-op.
+    assert (
+        ReWordAssistant(backend, chat_id="cli-0", owner=_OWNER)
+        .handle_message("Последнюю", now=_NOW + timedelta(minutes=1))
+        .wrote_state
+        is False
+    )
+
+    ask = cli_inst1.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask.wrote_state is False
+    assert ask.needs_clarification is True
+    assert len(backend.load_pending_disambiguation()) == _TWO
+
+    # Instance 2 (another chat) adds card 3!
+    cli_inst2 = ReWordAssistant(backend, chat_id="cli-2", owner=_OWNER)
+    cli_inst2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-cli-c3",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert len(cli_inst2.get_queue()) == _THREE
+
+    # Instance 3 (brand-new CLI invocation via run_cli!) replies "Последнюю":
+    # MUST NOT confirm all 3! Must refresh pending disambiguation & keep 3 cards.
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        ["--json", "command", "Последнюю"], backend=backend, stdout=out, stderr=err
+    )
+    assert rc == 0
+    assert not err.getvalue()
+    cli3_data = expect_object(parse_json(out.getvalue()))
+    assert cli3_data["wrote_state"] is False
+    assert cli3_data["needs_clarification"] is True
+    assert cli3_data["queue_size"] == _THREE
+    assert len(cli_inst2.get_queue()) == _THREE
+    assert len(backend.load_pending_disambiguation()) == _THREE
+
+    # Instance 4 (brand-new ReWordAssistant!) replies "All 2" -> confirms ONLY
+    # the 2 cards from the original question, leaving Card 3 safely in the queue.
+    cli_inst4 = ReWordAssistant(backend, chat_id="cli-4", owner=_OWNER)
+    confirm_two = cli_inst4.handle_message(
+        "\u0412\u0441\u0435 2",
+        operation_id="op-cli-all2",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert confirm_two.wrote_state is True
+    assert confirm_two.queue_size == 1
+    assert [c.current_version.payload.study_form for c in cli_inst4.get_queue()] == [
+        "to double-check"
+    ]
+    assert [c.study_form for c in parse_cards(backend.read_csv())] == [
+        "to double-check"
+    ]
+    assert backend.load_pending_disambiguation() == ()

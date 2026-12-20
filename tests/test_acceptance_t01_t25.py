@@ -26,6 +26,7 @@ from reword_assistant import (
     DialogueTurn,
     EncounterContext,
     ExportItemStatus,
+    GoogleDriveSheetsBackend,
     HistoryAction,
     InMemoryDriveBackend,
     LostWriteResponseError,
@@ -50,6 +51,7 @@ from reword_assistant import (
     verify_package_zip,
     verify_upgrade_preserves_workspace,
 )
+from tests.test_google_drive_backend import FakeGoogleTransport
 
 if TYPE_CHECKING:
     from reword_assistant import AddCardResponse, RotationProposal, WorkspaceState
@@ -2220,3 +2222,232 @@ def test_t10_t11_nl_import_safety_inspection_partial_words_and_cross_chat() -> N
         "to wrap up",
         "to double-check",
     }
+
+
+def _extract_latest_serialized_state(
+    settings_grid: list[list[str]], target_revision: int
+) -> str:
+    rev_col = 5
+    claim_col = 6
+    chunk_idx_col = 7
+    chunk_col = 9
+    min_log_cols = 10
+    rev_str = str(target_revision)
+    matching_rows = [
+        row
+        for row in settings_grid
+        if len(row) >= min_log_cols and row[rev_col] == rev_str
+    ]
+    assert matching_rows
+    last_claim = matching_rows[-1][claim_col]
+
+    def _chunk_index(row: list[str]) -> int:
+        return int(row[chunk_idx_col])
+
+    claim_rows = sorted(
+        (row for row in matching_rows if row[claim_col] == last_claim), key=_chunk_index
+    )
+    return "".join(row[chunk_col] for row in claim_rows)
+
+
+def _rewrite_settings_to_legacy_layout(
+    transport: FakeGoogleTransport, legacy_state: WorkspaceState
+) -> None:
+    db_file = transport.files[legacy_state.settings.database_id]
+    settings_grid = db_file.sheets["Settings"]
+    legacy_snapshot_json = _extract_latest_serialized_state(
+        settings_grid, legacy_state.revision
+    )
+    legacy_ac_rows: list[list[str]] = []
+    settings_base_cols = 3
+    for row in settings_grid:
+        trimmed = list(row[:settings_base_cols])
+        if any(trimmed) and trimmed[0] not in {"state_revision", "state_snapshot_json"}:
+            legacy_ac_rows.append(trimmed)
+    legacy_ac_rows.extend([
+        ["state_revision", str(legacy_state.revision), _NOW.isoformat()],
+        ["state_snapshot_json", legacy_snapshot_json, _NOW.isoformat()],
+    ])
+    db_file.sheets["Settings"] = legacy_ac_rows
+    assert all(len(row) <= settings_base_cols for row in db_file.sheets["Settings"])
+
+
+def _seed_legacy_pre_append_log_workspace(
+    tmp_path: Path,
+) -> tuple[FakeGoogleTransport, WorkspaceState, tuple[str, str, str, str], str, str]:
+    transport = FakeGoogleTransport(owner=_OWNER)
+    legacy_backend = GoogleDriveSheetsBackend(transport)
+    legacy_assistant = ReWordAssistant(
+        legacy_backend, chat_id="legacy-chat-1", owner=_OWNER
+    )
+    legacy_assistant.setup(now=_NOW)
+
+    snap_path = create_synthetic_reword_sqlite(
+        tmp_path / "t25_legacy.sqlite",
+        cards=(
+            _make_card(
+                "rw-t25-leg-1",
+                "to struggle something",
+                "бороться \u0441 чем-либо",
+                categories=frozenset({"GPT"}),
+            ),
+            _make_card(
+                "rw-t25-leg-2",
+                "to depend from",
+                "зависеть \u043e\u0442",
+                categories=frozenset({"GPT"}),
+                ipa="bad-ipa",
+            ),
+        ),
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    legacy_assistant.upload_snapshot(snap_path, snapshot_id="t25-leg-snap", now=_NOW)
+
+    added = legacy_assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="t25-leg-add",
+        now=_NOW,
+    )
+    assert added.card is not None
+    legacy_assistant.edit_card(
+        added.card.card_id,
+        translation_ru="довести вопрос до конца",
+        operation_id="t25-leg-edit",
+        now=_NOW,
+    )
+    findings = legacy_assistant.run_review(now=_NOW)
+    f_approve = next(
+        f
+        for f in findings
+        if f.card_ref == "rw-t25-leg-1" and f.field_name == "study_form"
+    )
+    f_reject = next(
+        f
+        for f in findings
+        if f.card_ref == "rw-t25-leg-2" and f.field_name == "study_form"
+    )
+    legacy_assistant.decide_review(
+        f_approve.finding_id,
+        decision=ReviewDecisionStatus.APPROVED,
+        operation_id="t25-leg-dec-1",
+        now=_NOW,
+    )
+    legacy_assistant.decide_review(
+        f_reject.finding_id,
+        decision=ReviewDecisionStatus.REJECTED,
+        operation_id="t25-leg-dec-2",
+        now=_NOW,
+    )
+    legacy_assistant.ignore_sense(
+        "gaudy",
+        PartOfSpeech.ADJECTIVE,
+        "gaudy_showy",
+        reason="\u041d\u0435 требуется для рабочих звонков",
+        operation_id="t25-leg-ign",
+        now=_NOW,
+    )
+
+    legacy_state = legacy_backend.load_state()
+    pre_ids = (
+        legacy_state.settings.folder_id,
+        legacy_state.settings.database_id,
+        legacy_state.settings.csv_file_id,
+        legacy_state.settings.csv_link,
+    )
+    _rewrite_settings_to_legacy_layout(transport, legacy_state)
+    return transport, legacy_state, pre_ids, f_approve.finding_id, f_reject.finding_id
+
+
+def _assert_legacy_migration_preserved(  # ruff: ignore[too-many-parameters]
+    *,
+    upgraded_assistant: ReWordAssistant,
+    reconnected_backend: GoogleDriveSheetsBackend,
+    legacy_state: WorkspaceState,
+    pre_ids: tuple[str, str, str, str],
+    approved_id: str,
+    rejected_id: str,
+) -> None:
+    final_state = reconnected_backend.load_state()
+    assert (
+        final_state.settings.folder_id,
+        final_state.settings.database_id,
+        final_state.settings.csv_file_id,
+        final_state.settings.csv_link,
+    ) == pre_ids
+
+    queued = upgraded_assistant.get_queue()
+    assert {c.current_version.payload.study_form for c in queued} == {
+        "to follow up on",
+        "to wrap up",
+    }
+    legacy_card = next(
+        c for c in queued if c.current_version.payload.study_form == "to follow up on"
+    )
+    assert legacy_card.current_version.version_number == _TWO
+    assert (
+        legacy_card.current_version.payload.translation_ru == "довести вопрос до конца"
+    )
+    assert {c.study_form for c in parse_cards(reconnected_backend.read_csv())} == {
+        "to follow up on",
+        "to wrap up",
+    }
+
+    legacy_op_ids = {entry.operation_id for entry in legacy_state.history}
+    final_op_ids = {entry.operation_id for entry in final_state.history}
+    assert legacy_op_ids.issubset(final_op_ids)
+    assert "t25-mig-add" in final_op_ids
+
+    decisions_by_id = {f.finding_id: f.decision for f in final_state.review_findings}
+    assert decisions_by_id[approved_id] is ReviewDecisionStatus.APPROVED
+    assert decisions_by_id[rejected_id] is ReviewDecisionStatus.REJECTED
+    assert all(
+        item.finding_id != rejected_id
+        for item in upgraded_assistant.get_review_page().items
+    )
+    assert any(item.expression == "gaudy" for item in final_state.ignored)
+
+
+def test_t25_upgrade_migrates_legacy_pre_append_log_sheets_database(
+    tmp_path: Path,
+) -> None:
+    transport, legacy_state, pre_ids, approved_id, rejected_id = (
+        _seed_legacy_pre_append_log_workspace(tmp_path)
+    )
+
+    upgraded_backend = GoogleDriveSheetsBackend(transport)
+    upgraded_assistant = ReWordAssistant(
+        upgraded_backend, chat_id="iphone-chat-2", owner=_OWNER
+    )
+    setup_res, _ = upgraded_assistant.setup(now=_NOW + timedelta(hours=1))
+    assert (
+        setup_res.settings.folder_id,
+        setup_res.settings.database_id,
+        setup_res.settings.csv_file_id,
+        setup_res.settings.csv_link,
+    ) == pre_ids
+
+    new_add = upgraded_assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="t25-mig-add",
+        now=_NOW + timedelta(hours=2),
+    )
+    assert new_add.response.wrote_state is True
+
+    # Settings!E:J append-only commit log is now materialized and readable cleanly.
+    log_col_start = 4
+    db_file = transport.files[legacy_state.settings.database_id]
+    assert any(
+        len(row) > log_col_start and any(row[log_col_start:])
+        for row in db_file.sheets["Settings"]
+    )
+
+    reconnected_backend = GoogleDriveSheetsBackend(transport)
+    assert reconnected_backend.connect_existing(owner=_OWNER) is not None
+    _assert_legacy_migration_preserved(
+        upgraded_assistant=upgraded_assistant,
+        reconnected_backend=reconnected_backend,
+        legacy_state=legacy_state,
+        pre_ids=pre_ids,
+        approved_id=approved_id,
+        rejected_id=rejected_id,
+    )
