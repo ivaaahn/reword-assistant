@@ -1,11 +1,19 @@
+import io
+import threading
 import urllib.parse
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from http import HTTPStatus
 from json import dumps as json_dumps
+from typing import TYPE_CHECKING
 
 import pytest
 
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+from reword_assistant.assistant import ReWordAssistant
+from reword_assistant.cli import run_cli
 from reword_assistant.csv_codec import parse_cards
 from reword_assistant.google_drive import (
     GoogleDriveSheetsBackend,
@@ -57,6 +65,7 @@ from reword_assistant.storage import (
     DestructiveConfirmationRequiredError,
     DriveBackend,
     DriveUnavailableError,
+    InMemoryDriveBackend,
     OptimisticLockError,
     ResourceIntegrityError,
     WorkspaceError,
@@ -65,6 +74,10 @@ from reword_assistant.storage import (
 
 _NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
 _OWNER = "user@example.com"
+_EXPECTED_CONCURRENT_CARDS = 2
+_EXPECTED_CONCURRENT_REVISION = 2
+_EXPECTED_CSV_FIELD_COUNT = 7
+_MIN_SETTINGS_ROW_COLS = 2
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 _SPREADSHEET_MIME = "application/vnd.google-apps.spreadsheet"
 _CSV_MIME = "text/csv"
@@ -122,52 +135,58 @@ def _parse_multipart_related(
 
 
 class FakeGoogleTransport:
-    """Deterministic in-process fake Google Drive v3 + Sheets v4 HTTP server."""
+    """Thread-safe in-process fake Google Drive v3 + Sheets v4 HTTP server."""
 
     def __init__(self, *, owner: str = _OWNER) -> None:
         self.owner = owner
+        self._lock = threading.RLock()
         self.files: dict[str, _FakeDriveFile] = {}
         self.requests: list[HttpRequest] = []
         self.raise_os_error = False
+        self.raise_os_error_on_batch_update = False
         self.force_status_code: int | None = None
         self.corrupt_next_csv_download = False
+        self.before_batch_update_hook: Callable[[HttpRequest], None] | None = None
         self._seq = 0
 
     def next_id(self, prefix: str) -> str:
-        self._seq += 1
-        return f"{prefix}-{self._seq}"
+        with self._lock:
+            self._seq += 1
+            return f"{prefix}-{self._seq}"
 
     def add_folder(
         self, name: str, *, parents: list[str] | None = None, owner: str | None = None
     ) -> _FakeDriveFile:
-        fid = self.next_id("folder")
-        rec = _FakeDriveFile(
-            file_id=fid,
-            name=name,
-            mime_type=_FOLDER_MIME,
-            owner=owner or self.owner,
-            parents=list(parents) if parents is not None else ["root"],
-        )
-        self.files[fid] = rec
-        return rec
+        with self._lock:
+            fid = self.next_id("folder")
+            rec = _FakeDriveFile(
+                file_id=fid,
+                name=name,
+                mime_type=_FOLDER_MIME,
+                owner=owner or self.owner,
+                parents=list(parents) if parents is not None else ["root"],
+            )
+            self.files[fid] = rec
+            return rec
 
     def send(self, request: HttpRequest) -> HttpResponse:
-        self.requests.append(request)
-        if self.raise_os_error:
-            msg = "Simulated network outage"
-            raise OSError(msg)
-        if self.force_status_code is not None:
-            return _json_resp(
-                self.force_status_code, {"error": {"code": self.force_status_code}}
-            )
+        with self._lock:
+            self.requests.append(request)
+            if self.raise_os_error:
+                msg = "Simulated network outage"
+                raise OSError(msg)
+            if self.force_status_code is not None:
+                return _json_resp(
+                    self.force_status_code, {"error": {"code": self.force_status_code}}
+                )
 
-        parsed = urllib.parse.urlsplit(request.url)
-        query = urllib.parse.parse_qs(parsed.query)
-        if parsed.netloc == "www.googleapis.com":
-            return self._route_drive(request, parsed.path, query)
-        if parsed.netloc == "sheets.googleapis.com":
-            return self._route_sheets(request, parsed.path)
-        return _json_resp(HTTPStatus.NOT_FOUND, {"error": "unknown host"})
+            parsed = urllib.parse.urlsplit(request.url)
+            query = urllib.parse.parse_qs(parsed.query)
+            if parsed.netloc == "www.googleapis.com":
+                return self._route_drive(request, parsed.path, query)
+            if parsed.netloc == "sheets.googleapis.com":
+                return self._route_sheets(request, parsed.path)
+            return _json_resp(HTTPStatus.NOT_FOUND, {"error": "unknown host"})
 
     def _route_drive(
         self, request: HttpRequest, path: str, query: dict[str, list[str]]
@@ -350,28 +369,9 @@ class FakeGoogleTransport:
         if rec is None or rec.trashed:
             return _json_resp(HTTPStatus.NOT_FOUND, {"error": "not found"})
         if sub == "values:batchClear" and request.method == "POST":
-            payload = expect_object(
-                parse_json(request.body.decode("utf-8")), context="batchClear"
-            )
-            for rng in expect_array(payload.get("ranges", []), context="ranges"):
-                sheet_name = expect_str(rng, context="range").split("!", 1)[0]
-                rec.sheets[sheet_name] = []
-            return _json_resp(HTTPStatus.OK, {"spreadsheetId": rec.file_id})
+            return self._handle_values_batch_clear(request, rec)
         if sub == "values:batchUpdate" and request.method == "POST":
-            payload = expect_object(
-                parse_json(request.body.decode("utf-8")), context="batchUpdate"
-            )
-            for item in expect_array(payload.get("data", []), context="data"):
-                item_obj = expect_object(item, context="value_range")
-                sheet_name = expect_str(item_obj["range"], context="range").split(
-                    "!", 1
-                )[0]
-                rows = [
-                    [expect_str(cell, context="cell") for cell in expect_array(r)]
-                    for r in expect_array(item_obj["values"], context="values")
-                ]
-                rec.sheets[sheet_name] = rows
-            return _json_resp(HTTPStatus.OK, {"spreadsheetId": rec.file_id})
+            return self._handle_values_batch_update(request, rec)
         if sub.startswith("values/") and request.method == "GET":
             range_str = urllib.parse.unquote(sub.removeprefix("values/"))
             sheet_name = range_str.split("!", 1)[0]
@@ -380,6 +380,93 @@ class FakeGoogleTransport:
                 {"range": range_str, "values": rec.sheets.get(sheet_name, [])},
             )
         return _json_resp(HTTPStatus.NOT_FOUND, {"error": "unknown values path"})
+
+    @staticmethod
+    def _handle_values_batch_clear(
+        request: HttpRequest, rec: _FakeDriveFile
+    ) -> HttpResponse:
+        payload = expect_object(
+            parse_json(request.body.decode("utf-8")), context="batchClear"
+        )
+        for rng in expect_array(payload.get("ranges", []), context="ranges"):
+            sheet_name = expect_str(rng, context="range").split("!", 1)[0]
+            rec.sheets[sheet_name] = []
+        return _json_resp(HTTPStatus.OK, {"spreadsheetId": rec.file_id})
+
+    def _check_expected_revision_header(
+        self, request: HttpRequest, rec: _FakeDriveFile
+    ) -> HttpResponse | None:
+        expected_header = next(
+            (
+                val
+                for key, val in request.headers.items()
+                if key.lower() == "x-expected-revision"
+            ),
+            None,
+        )
+        if expected_header is None:
+            return None
+        try:
+            expected_rev = int(expected_header)
+        except ValueError:
+            return _json_resp(
+                HTTPStatus.BAD_REQUEST, {"error": "invalid X-Expected-Revision"}
+            )
+        current_rev = self._read_current_revision(rec)
+        if current_rev is not None and current_rev != expected_rev:
+            return _json_resp(
+                HTTPStatus.PRECONDITION_FAILED,
+                {
+                    "error": {
+                        "code": int(HTTPStatus.PRECONDITION_FAILED),
+                        "actual_revision": current_rev,
+                    }
+                },
+            )
+        return None
+
+    def _handle_values_batch_update(
+        self, request: HttpRequest, rec: _FakeDriveFile
+    ) -> HttpResponse:
+        if self.before_batch_update_hook is not None:
+            self.before_batch_update_hook(request)
+        if self.raise_os_error_on_batch_update:
+            msg = "Simulated network failure during values:batchUpdate"
+            raise OSError(msg)
+
+        conflict_resp = self._check_expected_revision_header(request, rec)
+        if conflict_resp is not None:
+            return conflict_resp
+
+        payload = expect_object(
+            parse_json(request.body.decode("utf-8")), context="batchUpdate"
+        )
+        pending_updates: list[tuple[str, list[list[str]]]] = []
+        for item in expect_array(payload.get("data", []), context="data"):
+            item_obj = expect_object(item, context="value_range")
+            sheet_name = expect_str(item_obj["range"], context="range").split("!", 1)[0]
+            rows = [
+                [expect_str(cell, context="cell") for cell in expect_array(r)]
+                for r in expect_array(item_obj["values"], context="values")
+            ]
+            pending_updates.append((sheet_name, rows))
+        for sheet_name, rows in pending_updates:
+            existing_rows = rec.sheets.get(sheet_name, [])
+            updated_rows = list(rows)
+            if len(existing_rows) > len(updated_rows):
+                updated_rows.extend(existing_rows[len(updated_rows) :])
+            rec.sheets[sheet_name] = updated_rows
+        return _json_resp(HTTPStatus.OK, {"spreadsheetId": rec.file_id})
+
+    @staticmethod
+    def _read_current_revision(rec: _FakeDriveFile) -> int | None:
+        for row in rec.sheets.get("Settings", []):
+            if len(row) >= _MIN_SETTINGS_ROW_COLS and row[0] == "state_revision":
+                try:
+                    return int(row[1])
+                except ValueError:
+                    return None
+        return None
 
 
 def _make_payload(study_form: str, translation_ru: str) -> CardPayload:
@@ -562,7 +649,7 @@ def _build_rich_state(base: WorkspaceState) -> WorkspaceState:
         operation_id="op-2",
         action=HistoryAction.EDIT,
         timestamp=_NOW,
-        chat_id="chat-1",
+        chat_id="chatgpt-ios",
         summary="Edited translation",
         card_id="c-1",
         version_id="c-1-v2",
@@ -592,7 +679,7 @@ def _build_rich_state(base: WorkspaceState) -> WorkspaceState:
         user_pattern="If I would know",
         natural_us_variant="If I knew",
         recorded_at=_NOW,
-        source_chat_id="chat-1",
+        source_chat_id="chatgpt-ios",
     )
     ignored = IgnoredSense(
         unit_key="gaudy|adjective|showy",
@@ -651,7 +738,135 @@ def test_commit_and_load_state_round_trip_losslessly_across_all_models() -> None
 
     backend2 = GoogleDriveSheetsBackend(transport, settings=setup.settings)
     reloaded = backend2.load_state()
-    assert reloaded == committed
+    expected_card = committed.cards[0]
+    sanitized_versions = tuple(
+        replace(
+            ver,
+            metadata=replace(
+                ver.metadata,
+                context=(
+                    replace(ver.metadata.context, chat_id="")
+                    if ver.metadata.context is not None
+                    else None
+                ),
+            ),
+        )
+        for ver in expected_card.versions
+    )
+    expected_sanitized_card = replace(
+        expected_card,
+        current_version=sanitized_versions[-1],
+        versions=sanitized_versions,
+        extra_contexts=tuple(
+            replace(ctx, chat_id="") for ctx in expected_card.extra_contexts
+        ),
+    )
+    assert reloaded == replace(committed, cards=(expected_sanitized_card,))
+
+
+def test_raw_chat_ids_never_leak_into_settings_sheet() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    card = _make_rich_card()
+    secret_ctx = EncounterContext(
+        topic="retro", phrase="Let's wrap up.", chat_id="private-chat-xyz"
+    )
+    secret_v = replace(
+        card.current_version,
+        metadata=replace(card.current_version.metadata, context=secret_ctx),
+    )
+    secret_card = replace(
+        card,
+        current_version=secret_v,
+        versions=(card.versions[0], secret_v),
+        extra_contexts=(secret_ctx,),
+    )
+    state = replace(
+        backend.load_state(),
+        cards=(secret_card,),
+        history=(
+            HistoryEntry(
+                operation_id="op-secret",
+                action=HistoryAction.ADD,
+                timestamp=_NOW,
+                chat_id="private-chat-xyz",
+                summary="Added card",
+                card_id=secret_card.card_id,
+                version_id=secret_v.version_id,
+            ),
+            HistoryEntry(
+                operation_id="op-allowed",
+                action=HistoryAction.EXPORT,
+                timestamp=_NOW,
+                chat_id="chatgpt-ios",
+                summary="Exported",
+            ),
+        ),
+        speech_observations=(
+            SpeechObservation(
+                observation_id="obs-secret",
+                topic="standup",
+                difficulty_summary="Tense",
+                user_pattern="I am agree",
+                natural_us_variant="I agree",
+                recorded_at=_NOW,
+                source_chat_id="private-chat-xyz",
+            ),
+        ),
+    )
+    backend.commit_state(state)
+
+    db_sheets = transport.files[setup.settings.database_id].sheets
+    for row in db_sheets["Settings"]:
+        for cell in row:
+            assert "private-chat-xyz" not in cell
+    for row in db_sheets["Cards"]:
+        for cell in row:
+            assert "private-chat-xyz" not in cell
+
+    reloaded = GoogleDriveSheetsBackend(transport, settings=setup.settings).load_state()
+    assert not reloaded.history[0].chat_id
+    assert reloaded.history[1].chat_id == "chatgpt-ios"
+    assert not reloaded.speech_observations[0].source_chat_id
+    assert reloaded.cards[0].current_version.metadata.context is not None
+    assert not reloaded.cards[0].current_version.metadata.context.chat_id
+    assert not reloaded.cards[0].extra_contexts[0].chat_id
+
+
+def test_sheets_write_uses_single_batch_update_without_batch_clear() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    card = _make_rich_card()
+    rich_state = replace(_build_rich_state(backend.load_state()), cards=(card,))
+    committed = backend.commit_state(rich_state)
+    assert committed.revision == 1
+    assert all("/values:batchClear" not in req.url for req in transport.requests)
+
+    db_file = transport.files[setup.settings.database_id]
+    snapshot_before_failure = {
+        name: [list(row) for row in rows] for name, rows in db_file.sheets.items()
+    }
+
+    transport.raise_os_error_on_batch_update = True
+    with pytest.raises(DriveUnavailableError):
+        backend.commit_state(replace(committed, cards=(), vocabulary=()))
+    transport.raise_os_error_on_batch_update = False
+
+    assert db_file.sheets == snapshot_before_failure
+    assert all("/values:batchClear" not in req.url for req in transport.requests)
+
+    # Shrinking overwrites trailing rows with empty cells in one batchUpdate.
+    shrunk = backend.commit_state(replace(committed, cards=()))
+    assert shrunk.revision == _EXPECTED_CONCURRENT_REVISION
+    assert len(db_file.sheets["Cards"]) >= _EXPECTED_CONCURRENT_CARDS
+    assert db_file.sheets["Cards"][1] == [""] * len(db_file.sheets["Cards"][0])
+    reloaded = GoogleDriveSheetsBackend(transport, settings=setup.settings).load_state()
+    assert reloaded.cards == ()
+    assert all("/values:batchClear" not in req.url for req in transport.requests)
 
 
 def test_write_and_read_csv_sha256_verification_and_restore() -> None:
@@ -690,7 +905,7 @@ def test_write_and_read_csv_sha256_verification_and_restore() -> None:
     )
 
 
-def test_optimistic_lock_conflict_on_stale_remote_revision() -> None:
+def test_optimistic_lock_conflict_and_http_412_from_expected_revision_header() -> None:
     transport = FakeGoogleTransport()
     client_a = GoogleDriveSheetsBackend(transport)
     setup = client_a.setup_workspace(owner=_OWNER, now=_NOW)
@@ -701,15 +916,260 @@ def test_optimistic_lock_conflict_on_stale_remote_revision() -> None:
     assert state_a.revision == 0
     assert state_b.revision == 0
 
-    card = _make_rich_card()
-    committed_a = client_a.commit_state(replace(state_a, cards=(card,)))
+    card_a = _make_rich_card()
+    committed_a = client_a.commit_state(replace(state_a, cards=(card_a,)))
     assert committed_a.revision == 1
 
     with pytest.raises(OptimisticLockError) as exc_info:
         client_b.commit_state(replace(state_b, cards=()))
     assert exc_info.value.expected_revision == 0
     assert exc_info.value.actual_revision == 1
-    assert client_a.load_state().cards == (card,)
+
+    # Simulate a race between sheets_read_settings and values:batchUpdate -> HTTP 412.
+    state_b_fresh = client_b.load_state()
+    raced = False
+
+    def _race_commit(request: HttpRequest) -> None:
+        nonlocal raced
+        if raced:
+            return
+        raced = True
+        assert request.headers.get("X-Expected-Revision") == "1"
+        client_a.commit_state(replace(committed_a, ignored=()))
+
+    transport.before_batch_update_hook = _race_commit
+    try:
+        with pytest.raises(OptimisticLockError) as exc_412:
+            client_b.commit_state(replace(state_b_fresh, cards=()))
+    finally:
+        transport.before_batch_update_hook = None
+    assert exc_412.value.expected_revision == 1
+    assert exc_412.value.actual_revision == _EXPECTED_CONCURRENT_REVISION
+    reloaded_cards = client_a.load_state().cards
+    assert len(reloaded_cards) == 1
+    assert reloaded_cards[0].card_id == card_a.card_id
+    assert reloaded_cards[0].current_version.payload == card_a.current_version.payload
+
+
+def _make_once_barrier_hook(
+    barrier: threading.Barrier,
+) -> Callable[[WorkspaceState], None]:
+    hook_lock = threading.Lock()
+    waited_threads: set[int] = set()
+
+    def _barrier_once(_state: WorkspaceState) -> None:
+        tid = threading.get_ident()
+        with hook_lock:
+            if tid in waited_threads:
+                return
+            waited_threads.add(tid)
+        barrier.wait(timeout=5.0)
+
+    return _barrier_once
+
+
+def _assert_concurrent_persisted(
+    transport: FakeGoogleTransport, database_id: str
+) -> None:
+    verifier = GoogleDriveSheetsBackend(transport)
+    connected = verifier.connect_existing(owner=_OWNER)
+    assert connected is not None
+    assert connected.revision == _EXPECTED_CONCURRENT_REVISION
+
+    study_forms = {card.current_version.payload.study_form for card in connected.cards}
+    assert study_forms == {"to follow up on", "to wrap up"}
+
+    db_sheets = transport.files[database_id].sheets
+    cards_sheet_forms = {row[1] for row in db_sheets["Cards"][1:] if len(row) > 1}
+    assert {"to follow up on", "to wrap up"}.issubset(cards_sheet_forms)
+
+    csv_forms = {
+        item.study_form
+        for item in parse_cards(verifier.read_csv(), strict_quoting=True)
+    }
+    assert csv_forms == study_forms
+
+    add_entries = [
+        entry for entry in connected.history if entry.action == HistoryAction.ADD
+    ]
+    assert len(add_entries) == _EXPECTED_CONCURRENT_CARDS
+    assert {entry.chat_id for entry in add_entries} == {"chatgpt-ios", "codex-desktop"}
+
+
+def test_concurrent_two_clients_with_barrier_preserve_both_cards_and_history() -> None:
+    transport = FakeGoogleTransport()
+    setup = GoogleDriveSheetsBackend(transport).setup_workspace(owner=_OWNER, now=_NOW)
+    hook = _make_once_barrier_hook(threading.Barrier(2))
+    backend_a = GoogleDriveSheetsBackend(
+        transport, settings=setup.settings, before_commit_hook=hook
+    )
+    backend_b = GoogleDriveSheetsBackend(
+        transport, settings=setup.settings, before_commit_hook=hook
+    )
+
+    results: dict[str, tuple[bool, str | None]] = {}
+    errors: list[BaseException] = []
+    results_lock = threading.Lock()
+
+    def _run_client(name: str, backend: DriveBackend, chat_id: str, expr: str) -> None:
+        try:
+            assistant = ReWordAssistant(backend, chat_id=chat_id, owner=_OWNER)
+            resp = assistant.handle_message(f"Добавь в ReWord: {expr}", now=_NOW)
+            with results_lock:
+                results[name] = (resp.wrote_state, resp.csv_link)
+        except BaseException as exc:  # ruff: ignore[catch-exception-or-base-exception]
+            with results_lock:
+                errors.append(exc)
+
+    threads = (
+        threading.Thread(
+            target=_run_client, args=("a", backend_a, "chatgpt-ios", "to follow up on")
+        ),
+        threading.Thread(
+            target=_run_client, args=("b", backend_b, "codex-desktop", "to wrap up")
+        ),
+    )
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+
+    assert not errors
+    assert results == {
+        "a": (True, setup.settings.csv_link),
+        "b": (True, setup.settings.csv_link),
+    }
+    _assert_concurrent_persisted(transport, setup.settings.database_id)
+
+
+def _active_ids_by_mime(transport: FakeGoogleTransport, mime_type: str) -> set[str]:
+    return {
+        fid
+        for fid, rec in transport.files.items()
+        if rec.mime_type == mime_type and not rec.trashed
+    }
+
+
+def test_renamed_database_status_via_cli_does_not_create_duplicate_or_zero_csv() -> (
+    None
+):
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    assistant = ReWordAssistant(backend, chat_id="chatgpt-web", owner=_OWNER)
+    assert assistant.handle_message(
+        "Добавь в ReWord: to follow up on", now=_NOW
+    ).wrote_state
+    original_csv = backend.read_csv()
+    assert len(parse_cards(original_csv, strict_quoting=True)) == 1
+
+    transport.files[setup.settings.database_id].name = "Personal Vocabulary DB"
+    transport.files[setup.settings.csv_file_id].name = "Personal Export.csv"
+    spreadsheets_before = _active_ids_by_mime(transport, _SPREADSHEET_MIME)
+    csv_files_before = _active_ids_by_mime(transport, _CSV_MIME)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    assert (
+        run_cli(["--json", "status"], transport=transport, stdout=out, stderr=err) == 0
+    )
+    assert not err.getvalue()
+    status_payload = expect_object(parse_json(out.getvalue()), context="cli_status")
+    assert status_payload["queue_size"] == 1
+    assert status_payload["csv_link"] == setup.settings.csv_link
+
+    assert _active_ids_by_mime(transport, _SPREADSHEET_MIME) == spreadsheets_before
+    assert _active_ids_by_mime(transport, _CSV_MIME) == csv_files_before
+    assert (
+        transport.files[setup.settings.csv_file_id].content.decode("utf-8")
+        == original_csv
+    )
+
+    fresh = GoogleDriveSheetsBackend(transport)
+    repeat = fresh.setup_workspace(owner=_OWNER, now=_NOW)
+    assert repeat.created_resources == ()
+    assert repeat.settings.database_id == setup.settings.database_id
+    assert repeat.settings.csv_file_id == setup.settings.csv_file_id
+    assert len(fresh.load_state().cards) == 1
+
+
+def test_cli_command_drive_unavailable_outputs_emergency_csv_and_exits_zero() -> None:
+    down_transport = FakeGoogleTransport()
+    down_transport.raise_os_error = True
+
+    out_plain = io.StringIO()
+    err_plain = io.StringIO()
+    rc_plain = run_cli(
+        ["command", "Добавь в ReWord: to follow up on"],
+        transport=down_transport,
+        stdout=out_plain,
+        stderr=err_plain,
+    )
+    assert rc_plain == 0
+    assert not err_plain.getvalue()
+    plain_text = out_plain.getvalue()
+    assert "to follow up on" in plain_text
+    csv_lines = [
+        line for line in plain_text.splitlines() if line.startswith('"to follow up on"')
+    ]
+    assert len(csv_lines) == 1
+    parsed_plain = parse_cards(csv_lines[0], strict_quoting=True)
+    assert len(parsed_plain) == 1
+    assert len(parsed_plain[0].to_row()) == _EXPECTED_CSV_FIELD_COUNT
+
+    out_json = io.StringIO()
+    err_json = io.StringIO()
+    rc_json = run_cli(
+        ["--json", "command", "Добавь в ReWord: to follow up on"],
+        transport=down_transport,
+        stdout=out_json,
+        stderr=err_json,
+    )
+    assert rc_json == 0
+    assert not err_json.getvalue()
+    payload = expect_object(parse_json(out_json.getvalue()), context="cli_emergency")
+    emergency_csv = expect_str(payload["emergency_csv"], context="emergency_csv")
+    parsed_json = parse_cards(emergency_csv, strict_quoting=True)
+    assert len(parsed_json) == 1
+    assert len(parsed_json[0].to_row()) == _EXPECTED_CSV_FIELD_COUNT
+
+
+def test_restore_database_rejects_moved_or_foreign_owned_spreadsheet() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    card = _make_rich_card()
+    backend.commit_state(replace(backend.load_state(), cards=(card,)))
+
+    db_file = transport.files[setup.settings.database_id]
+    db_file.parents = ["external-folder"]
+    snapshot_sheets = {
+        name: [list(row) for row in rows] for name, rows in db_file.sheets.items()
+    }
+    with pytest.raises(ResourceIntegrityError):
+        backend.restore_database_from_version(confirmed=True)
+    assert db_file.sheets == snapshot_sheets
+
+    db_file.parents = [setup.settings.folder_id]
+    db_file.owner = "stranger@example.com"
+    with pytest.raises(ResourceIntegrityError):
+        backend.restore_database_from_version(confirmed=True)
+    assert db_file.sheets == snapshot_sheets
+
+    # InMemoryDriveBackend also rejects restoring onto a moved or foreign-owned DB.
+    mem_backend = InMemoryDriveBackend()
+    mem_setup = mem_backend.setup_workspace(owner=_OWNER, now=_NOW)
+    mem_backend.commit_state(replace(mem_backend.load_state(), cards=(card,)))
+    mem_backend.move_resource_outside_workspace(
+        mem_setup.settings.database_id, "external-folder"
+    )
+    with pytest.raises(ResourceIntegrityError):
+        mem_backend.restore_database_from_version(confirmed=True)
+    mem_res = mem_backend.get_resource(mem_setup.settings.database_id)
+    assert mem_res is not None
+    assert mem_res.parent_id == "external-folder"
 
 
 def test_resource_guards_allow_rename_and_block_owner_move_swap_and_missing_db() -> (

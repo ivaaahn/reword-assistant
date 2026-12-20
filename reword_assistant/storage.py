@@ -1284,6 +1284,39 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
             link = self.rebuild_csv()
             return link, link_changed
 
+    def _verify_and_ensure_restore_targets(self, target: WorkspaceState) -> None:
+        folder = self._resources.get(target.settings.folder_id)
+        if folder is not None:
+            if folder.owner != target.settings.folder_owner:
+                raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
+            if folder.parent_id is not None:
+                raise ResourceIntegrityError.moved_outside_workspace(
+                    _WORKSPACE_FOLDER_NAME
+                )
+        if folder is None or folder.trashed:
+            self._resources[target.settings.folder_id] = DriveResource(
+                resource_id=target.settings.folder_id,
+                name=_WORKSPACE_FOLDER_NAME,
+                kind=DriveResourceKind.FOLDER,
+                owner=target.settings.folder_owner,
+                parent_id=None,
+            )
+
+        db_res = self._resources.get(target.settings.database_id)
+        if db_res is not None:
+            if db_res.owner != target.settings.folder_owner:
+                raise ResourceIntegrityError.owner_changed(_DATABASE_NAME)
+            if db_res.parent_id != target.settings.folder_id:
+                raise ResourceIntegrityError.moved_outside_workspace(_DATABASE_NAME)
+        if db_res is None or db_res.trashed:
+            self._resources[target.settings.database_id] = DriveResource(
+                resource_id=target.settings.database_id,
+                name=_DATABASE_NAME,
+                kind=DriveResourceKind.SPREADSHEET,
+                owner=target.settings.folder_owner,
+                parent_id=target.settings.folder_id,
+            )
+
     def restore_database_from_version(
         self, version_index: int = -1, *, confirmed: bool
     ) -> WorkspaceState:
@@ -1297,25 +1330,7 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
             except IndexError as exc:
                 raise DatabaseRecoveryRequiredError.no_version(version_index) from exc
 
-            folder = self._resources.get(target.settings.folder_id)
-            if folder is None or folder.trashed:
-                self._resources[target.settings.folder_id] = DriveResource(
-                    resource_id=target.settings.folder_id,
-                    name=_WORKSPACE_FOLDER_NAME,
-                    kind=DriveResourceKind.FOLDER,
-                    owner=target.settings.folder_owner,
-                    parent_id=None,
-                )
-
-            db_res = self._resources.get(target.settings.database_id)
-            if db_res is None or db_res.trashed:
-                self._resources[target.settings.database_id] = DriveResource(
-                    resource_id=target.settings.database_id,
-                    name=_DATABASE_NAME,
-                    kind=DriveResourceKind.SPREADSHEET,
-                    owner=target.settings.folder_owner,
-                    parent_id=target.settings.folder_id,
-                )
+            self._verify_and_ensure_restore_targets(target)
 
             self.faults.database_corrupted = False
             expected_csv = _serialize_queue(target)

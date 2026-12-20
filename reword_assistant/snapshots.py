@@ -773,12 +773,10 @@ def _deduplicate_backups(
     stored_backups: Sequence[SnapshotRecord], new_snapshot: SnapshotRecord
 ) -> tuple[SnapshotRecord, ...]:
     deduped: list[SnapshotRecord] = []
-    seen_ids: set[str] = set()
     seen_hashes: set[str] = set()
     for backup in (*stored_backups, new_snapshot):
-        if backup.snapshot_id in seen_ids or backup.sha256 in seen_hashes:
+        if backup.sha256 in seen_hashes:
             continue
-        seen_ids.add(backup.snapshot_id)
         seen_hashes.add(backup.sha256)
         deduped.append(backup)
     return tuple(deduped)
@@ -915,7 +913,8 @@ def apply_rotation_decision(
     remaining = tuple(
         backup
         for backup in stored_backups
-        if backup.snapshot_id != proposal.candidate_to_trash.snapshot_id
+        if backup.sha256 != proposal.candidate_to_trash.sha256
+        or backup.snapshot_id != proposal.candidate_to_trash.snapshot_id
     )
     return remaining, proposal.candidate_to_trash
 

@@ -9,7 +9,12 @@ from typing import TYPE_CHECKING, TextIO
 
 from reword_assistant.assistant import AssistantResponse, ReWordAssistant
 from reword_assistant.google_drive import GoogleDriveSheetsBackend, UrllibHttpTransport
-from reword_assistant.storage import DriveBackend, InMemoryDriveBackend, WorkspaceError
+from reword_assistant.storage import (
+    DriveBackend,
+    DriveUnavailableError,
+    InMemoryDriveBackend,
+    WorkspaceError,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -174,6 +179,11 @@ def _emit_response(
         )
         return
     out.write(response.message + "\n")
+    if response.emergency_csv is not None:
+        out.write("Emergency CSV:\n")
+        out.write(response.emergency_csv)
+        if not response.emergency_csv.endswith("\n"):
+            out.write("\n")
 
 
 def _dispatch_cli_subcommand(
@@ -220,15 +230,22 @@ def _execute_cli(
         active_backend = GoogleDriveSheetsBackend(active_transport)
 
     assistant = ReWordAssistant(active_backend, chat_id=args.chat_id, owner=args.owner)
-    if args.subcommand != "setup" and (
-        (backend is None and args.in_memory)
-        or isinstance(active_backend, GoogleDriveSheetsBackend)
-    ):
-        active_backend.setup_workspace(
-            owner=args.owner,
-            now=datetime.now(tz=UTC),
-            preferred_folder_id=args.folder_id,
-        )
+    if args.subcommand != "setup":
+        if backend is None and args.in_memory:
+            active_backend.setup_workspace(
+                owner=args.owner,
+                now=datetime.now(tz=UTC),
+                preferred_folder_id=args.folder_id,
+            )
+        elif isinstance(active_backend, GoogleDriveSheetsBackend):
+            try:
+                active_backend.connect_existing(
+                    owner=args.owner, preferred_folder_id=args.folder_id
+                )
+            except DriveUnavailableError:
+                if args.subcommand != "command":
+                    raise
+                active_backend.faults.drive_unavailable = True
 
     return _dispatch_cli_subcommand(assistant, args)
 

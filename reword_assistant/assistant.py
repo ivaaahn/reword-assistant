@@ -121,6 +121,7 @@ _RU_NUMBER_WORDS: dict[str, int] = {
     "одно": 1,
     "один": 1,
     "одна": 1,
+    "одну": 1,
     "последнее": 1,
     "два": 2,
     "две": 2,
@@ -132,14 +133,25 @@ _RU_NUMBER_WORDS: dict[str, int] = {
     "восемь": 8,
     "девять": 9,
     "десять": 10,
+    "одиннадцать": 11,
+    "двенадцать": 12,
+    "тринадцать": 13,
+    "четырнадцать": 14,
+    "пятнадцать": 15,
+    "шестнадцать": 16,
+    "семнадцать": 17,
+    "восемнадцать": 18,
+    "девятнадцать": 19,
+    "двадцать": 20,
 }
 _DIALOGUE_LAST_RE = re.compile(
     r"^\s*(?:закинь(?:те)?|добавь(?:те)?|добавить)\s+"
     r"(?:в\s+reword\s*[:\u2014-]?\s*)?"
     r"последн(?:и\u0435|их|\u0435\u0435|юю|ий)?\s+"
-    r"(?:(?P<count>\d+|одно|один|одна|два|две|три|четыре|пять|"
-    r"шесть|семь|восемь|девять|десять)\s+)?"
-    r"(?:слов[\u0430\u043e]?|выражени[яей]|фраз[ыу]?)"
+    r"(?:(?P<count>\d+|одну|одно|один|одна|два|две|три|четыре|пять|"
+    r"шесть|семь|восемь|девять|десять)"
+    r"(?:\s+(?:слов[\u0430\u043e]?|выражени[яей]|фраз[ыу]?))?|"
+    r"(?:слов[\u0430\u043e]?|выражени[яей]|фраз[ыу]?))"
     r"(?:\s+из\s+диалога)?(?:\s+в\s+reword)?\s*[.!?]*$",
     re.IGNORECASE,
 )
@@ -176,9 +188,11 @@ _ANALYZE_SPEECH_RE = re.compile(
     r"^\s*разбери\s+мои\s+ошибки\b(?:\s*[:\u2014-]?\s*(?P<utt>.+))?", re.IGNORECASE
 )
 _DISCUSSION_RE = re.compile(
-    r"^\s*(?:что\s+значит|объясни|разница|почему|как\s+(?:сказать|переводится))\b",
+    r"^\s*(?:что\s+значит|объясни|разница|почему|"
+    r"переведи(?:те)?|как\s+(?:сказать|переводится|перевести|будет)|перевод)\b",
     re.IGNORECASE,
 )
+_QUOTED_SEGMENT_RE = re.compile(r"«[^»]*»|\"[^\"]*\"|(?<!\w)'[^']*'(?!\w)")
 _IMPORT_NEGATION_RE = re.compile(
     r"(?:\bн\u0435\s+импортировал(?:\u0430|и)?\b|"
     r"ещ[её]\s+не\s+импортировал(?:\u0430|и)?\b|"
@@ -186,6 +200,41 @@ _IMPORT_NEGATION_RE = re.compile(
     r"ничего\s+не\s+импортировал(?:\u0430|и)?\b)",
     re.IGNORECASE,
 )
+_IMPORT_PARTIAL_UNKNOWN_RE = re.compile(
+    r"(?:импортировал(?:\u0430|и)?(?:\s+(?:пока|ещ[её]))?\s+не\s+вс[её]\b|"
+    r"\bн\u0435\s+вс[её](?:\s+(?:пока|ещ[её]))?\s+импортировал(?:\u0430|и)?\b|"
+    r"импортировал(?:\u0430|и)?(?:\s+(?:пока|ещ[её]))?\s+не\s*полностью\b|"
+    r"импортировал(?:\u0430|и)?\s+(?:только\s+)?часть\b|"
+    r"импортировал(?:\u0430|и)?\s+частично\b|"
+    r"\b\u0447\u0430\u0441\u0442\u0438\u0447\u043d\u043e\s+импортировал(?:\u0430|и)?\b)",
+    re.IGNORECASE,
+)
+_IMPORT_PREFIX_RE = re.compile(r"^\s*импортировал(?:\u0430|и)?\s+", re.IGNORECASE)
+_DISAMBIG_EXPORT_ID_RE = re.compile(
+    r"\b(?P<export_id>exp-[a-z0-9-]+|current-queue)\b", re.IGNORECASE
+)
+_DISAMBIG_LATEST_COUNT_RE = re.compile(
+    r"^\s*(?:все|вс[её]|последн(?:и\u0435|юю|яя|их)|нов(?:ую|ые|ая))\s+"
+    r"(?P<count>\d+|[\u0430-\u044f\u0451]+)(?:\s+карточ\w*)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_DISAMBIG_EARLIER_COUNT_RE = re.compile(
+    r"^\s*(?:предыдущ(?:и\u0435|ую|ая|их)|перв(?:ые|ую|ая|ых)|стар(?:ую|ые|ая))\s+"
+    r"(?P<count>\d+|[\u0430-\u044f\u0451]+)(?:\s+карточ\w*)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_DISAMBIG_LATEST_ORD_RE = re.compile(
+    r"^\s*(?:последн(?:юю|яя|и\u0435)|нов(?:ую|ая|ые))\s*[.!?]*$", re.IGNORECASE
+)
+_DISAMBIG_EARLIER_ORD_RE = re.compile(
+    r"^\s*(?:предыдущ(?:ую|ая|и\u0435)|перв(?:ую|ая)|стар(?:ую|ая))\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_DISAMBIG_BARE_COUNT_RE = re.compile(
+    r"^\s*(?P<count>\d+|[\u0430-\u044f\u0451]+)(?:\s+карточ\w*)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_DISAMBIG_VERSION_RE = re.compile(r"^\s*v(?P<ver>\d+)\s*[.!?]*$", re.IGNORECASE)
 _IMPORT_PARTIAL_COUNT_RE = re.compile(
     r"импортировал(?:\u0430|и)?\s+(?P<imported>\d+)\s+из\s+(?P<total>\d+)",
     re.IGNORECASE,
@@ -349,10 +398,10 @@ def _resolve_now(now: datetime | None) -> datetime:
     return now.astimezone(UTC)
 
 
-def _new_op_id(prefix: str, chat_id: str, operation_id: str | None) -> str:
+def _new_op_id(prefix: str, operation_id: str | None) -> str:
     if operation_id is not None:
         return operation_id
-    return f"{prefix}-{chat_id}-{uuid4().hex[:12]}"
+    return f"{prefix}-{uuid4().hex[:12]}"
 
 
 def _queued_cards(state: WorkspaceState) -> tuple[QueueCard, ...]:
@@ -382,7 +431,9 @@ def _active_snapshot(state: WorkspaceState) -> SnapshotRecord | None:
     active_id = state.settings.active_snapshot_id
     if active_id is None:
         return None
-    return next((s for s in state.snapshots if s.snapshot_id == active_id), None)
+    return next(
+        (s for s in reversed(state.snapshots) if s.snapshot_id == active_id), None
+    )
 
 
 def _require_active_snapshot(state: WorkspaceState) -> SnapshotRecord:
@@ -941,6 +992,113 @@ def _resolve_explicit_export(
     return target
 
 
+def _collect_distinct_unconfirmed_exports(
+    state: WorkspaceState, now: datetime
+) -> tuple[list[ExportRecord], dict[str, QueueCard]]:
+    cards_by_id = {c.card_id: c for c in state.cards}
+    unconfirmed = _find_unconfirmed_exports(state)
+    distinct = list(_deduplicate_export_snapshots(unconfirmed, cards_by_id))
+    distinct_sigs = {_export_active_signature(exp, cards_by_id) for exp in distinct}
+    queued = _queued_cards(state)
+    live_sig = frozenset((c.card_id, c.current_version.version_id) for c in queued)
+    if live_sig and live_sig not in distinct_sigs:
+        distinct.append(_build_live_queue_export(queued, now))
+    return distinct, cards_by_id
+
+
+def _parse_ru_count(token: str) -> int | None:
+    cleaned = token.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned.isdigit():
+        value = int(cleaned)
+        return value if value > 0 else None
+    return _RU_NUMBER_WORDS.get(cleaned)
+
+
+def _parse_contextual_disambiguation_choice(
+    lower: str,
+) -> tuple[str, int | None] | None:
+    if _DISAMBIG_LATEST_ORD_RE.match(lower) is not None:
+        return ("latest", None)
+    if _DISAMBIG_EARLIER_ORD_RE.match(lower) is not None:
+        return ("earlier", None)
+    ver_match = _DISAMBIG_VERSION_RE.match(lower)
+    if ver_match is not None:
+        ver_num = int(ver_match["ver"])
+        return ("version", ver_num) if ver_num > 0 else None
+    bare_match = _DISAMBIG_BARE_COUNT_RE.match(lower)
+    if bare_match is not None:
+        count = _parse_ru_count(bare_match["count"])
+        return ("exact_count", count) if count is not None else None
+    return None
+
+
+def _parse_disambiguation_choice(
+    text: str, *, allow_contextual: bool
+) -> tuple[str, int | None] | None:
+    lower = text.strip().lower()
+    if not lower:
+        return None
+
+    for pattern, kind in (
+        (_DISAMBIG_LATEST_COUNT_RE, "latest"),
+        (_DISAMBIG_EARLIER_COUNT_RE, "earlier"),
+    ):
+        match = pattern.match(lower)
+        if match is not None:
+            count = _parse_ru_count(match["count"])
+            if count is not None:
+                return (kind, count)
+
+    if allow_contextual:
+        return _parse_contextual_disambiguation_choice(lower)
+    return None
+
+
+def _match_version_disambiguation_export(
+    distinct: Sequence[ExportRecord],
+    cards_by_id: dict[str, QueueCard],
+    version_number: int,
+) -> ExportRecord | None:
+    ver_matches = [
+        exp
+        for exp in distinct
+        if any(
+            exp.status_for_version(item.version_id) is ExportItemStatus.PENDING
+            and (c := cards_by_id.get(item.card_id)) is not None
+            and c.state is CardQueueState.QUEUED
+            and item.version_number == version_number
+            for item in exp.items
+        )
+    ]
+    return ver_matches[-1] if len(ver_matches) == 1 else None
+
+
+def _match_disambiguation_export(
+    distinct: Sequence[ExportRecord],
+    cards_by_id: dict[str, QueueCard],
+    choice: tuple[str, int | None],
+) -> ExportRecord | None:
+    if not distinct:
+        return None
+    kind, count = choice
+    if kind == "version" and count is not None:
+        return _match_version_disambiguation_export(distinct, cards_by_id, count)
+    if count is not None:
+        size_matches = [
+            exp
+            for exp in distinct
+            if len(_export_active_signature(exp, cards_by_id)) == count
+        ]
+        if not size_matches:
+            return None
+        return size_matches[0] if kind == "earlier" else size_matches[-1]
+    if kind == "earlier":
+        return distinct[0]
+    return distinct[-1] if kind == "latest" else None
+
+
 def _resolve_target_export(
     *,
     state: WorkspaceState,
@@ -949,8 +1107,8 @@ def _resolve_target_export(
     verified_link: str | None,
     now: datetime,
 ) -> ExportRecord | ConfirmImportResponse:
-    cards_by_id = {c.card_id: c for c in state.cards}
     if export_id is not None:
+        cards_by_id = {c.card_id: c for c in state.cards}
         return _resolve_explicit_export(
             state=state,
             export_id=export_id,
@@ -959,13 +1117,7 @@ def _resolve_target_export(
             now=now,
         )
 
-    unconfirmed = _find_unconfirmed_exports(state)
-    distinct = list(_deduplicate_export_snapshots(unconfirmed, cards_by_id))
-    distinct_sigs = {_export_active_signature(exp, cards_by_id) for exp in distinct}
-    queued = _queued_cards(state)
-    live_sig = frozenset((c.card_id, c.current_version.version_id) for c in queued)
-    if live_sig and live_sig not in distinct_sigs:
-        distinct.append(_build_live_queue_export(queued, now))
+    distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
 
     if not distinct:
         return ConfirmImportResponse(
@@ -1172,6 +1324,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         self._dialogue_turns: list[DialogueTurn] = []
         self._last_review_offset = 0
         self._last_review_filter: ReviewFilter | None = None
+        self._awaiting_import_disambiguation = False
+        self._pending_disambiguation_options: tuple[tuple[str, str], ...] = ()
 
     def record_dialogue_turn(self, turn: DialogueTurn) -> None:
         self._dialogue_turns.append(turn)
@@ -1584,6 +1738,70 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 return handler(match.group(group_name) or "")
         return None
 
+    def _dispatch_route_command(
+        self,
+        normalized: str,
+        *,
+        lower: str,
+        unquoted_lower: str,
+        now: datetime,
+        operation_id: str | None,
+    ) -> AssistantResponse:
+        routes: tuple[tuple[str, bool, Callable[[], AssistantResponse]], ...] = (
+            ("настрой", False, lambda: self._handle_setup_command(now=now)),
+            ("покажи статус", False, lambda: self.status(now=now)[1]),
+            ("что в очереди", False, self._handle_queue_summary),
+            ("пересобери csv", False, lambda: self.rebuild_csv(now=now)),
+            (
+                "выгрузи",
+                False,
+                lambda: self.export_queue(operation_id=operation_id, now=now)[1],
+            ),
+            (
+                "импортировал",
+                True,
+                lambda: self._handle_import_command(
+                    normalized,
+                    unquoted_lower=unquoted_lower,
+                    now=now,
+                    operation_id=operation_id,
+                ),
+            ),
+            (
+                "отмени последнее действие",
+                False,
+                lambda: self.undo_last_action(operation_id=operation_id, now=now),
+            ),
+            ("обнови базу", False, self._handle_update_db_command),
+            (
+                "проведи ревизию",
+                False,
+                lambda: self._handle_review_command(lower=lower, now=now),
+            ),
+            ("покажи прогресс", False, self._handle_progress_command),
+            (
+                "что повторить",
+                False,
+                lambda: self._handle_recommendations_command(now=now),
+            ),
+        )
+        for trigger, use_unquoted, handler in routes:
+            haystack = unquoted_lower if use_unquoted else lower
+            if trigger in haystack:
+                return handler()
+        if "следующ" in lower and ("замечан" in lower or "ревиз" in lower):
+            return self._handle_review_command(lower=lower, now=now)
+        if lower == "статус":
+            return self.status(now=now)[1]
+
+        return AssistantResponse(
+            message=(
+                "Команда на запись не распознана; обсуждение не изменяет очередь "
+                "и словарь ReWord."
+            ),
+            wrote_state=False,
+        )
+
     def _dispatch_command(
         self,
         normalized: str,
@@ -1602,7 +1820,10 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         if regex_response is not None:
             return regex_response
 
-        if _IMPORT_NEGATION_RE.search(lower) is not None:
+        unquoted_lower = _QUOTED_SEGMENT_RE.sub(" ", lower)
+        if _IMPORT_NEGATION_RE.search(unquoted_lower) is not None:
+            self._awaiting_import_disambiguation = False
+            self._pending_disambiguation_options = ()
             state = self.backend.load_state()
             return AssistantResponse(
                 message=(
@@ -1614,47 +1835,21 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 csv_link=self.backend.get_verified_csv_link(),
             )
 
-        routes: tuple[tuple[str, Callable[[], AssistantResponse]], ...] = (
-            ("настрой", lambda: self._handle_setup_command(now=now)),
-            ("покажи статус", lambda: self.status(now=now)[1]),
-            ("что в очереди", self._handle_queue_summary),
-            ("пересобери csv", lambda: self.rebuild_csv(now=now)),
-            (
-                "выгрузи",
-                lambda: self.export_queue(operation_id=operation_id, now=now)[1],
-            ),
-            (
-                "импортировал",
-                lambda: self._handle_import_command(
-                    normalized, lower=lower, now=now, operation_id=operation_id
-                ),
-            ),
-            (
-                "отмени последнее действие",
-                lambda: self.undo_last_action(operation_id=operation_id, now=now),
-            ),
-            ("обнови базу", self._handle_update_db_command),
-            (
-                "проведи ревизию",
-                lambda: self._handle_review_command(lower=lower, now=now),
-            ),
-            ("покажи прогресс", self._handle_progress_command),
-            ("что повторить", lambda: self._handle_recommendations_command(now=now)),
+        disambig_resp = self._try_handle_disambiguation_reply(
+            normalized,
+            allow_contextual=self._awaiting_import_disambiguation,
+            now=now,
+            operation_id=operation_id,
         )
-        for trigger, handler in routes:
-            if trigger in lower:
-                return handler()
-        if "следующ" in lower and ("замечан" in lower or "ревиз" in lower):
-            return self._handle_review_command(lower=lower, now=now)
-        if lower == "статус":
-            return self.status(now=now)[1]
+        if disambig_resp is not None:
+            return disambig_resp
 
-        return AssistantResponse(
-            message=(
-                "Команда на запись не распознана; обсуждение не изменяет очередь "
-                "и словарь ReWord."
-            ),
-            wrote_state=False,
+        return self._dispatch_route_command(
+            normalized,
+            lower=lower,
+            unquoted_lower=unquoted_lower,
+            now=now,
+            operation_id=operation_id,
         )
 
     def _resolve_single_queued_card(
@@ -1865,12 +2060,130 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             csv_link=link,
         )
 
+    def _resolve_explicit_export_id_reply(
+        self, text: str, *, now: datetime, operation_id: str | None
+    ) -> AssistantResponse | None:
+        id_match = _DISAMBIG_EXPORT_ID_RE.search(text)
+        if id_match is None:
+            return None
+        start, end = id_match.span("export_id")
+        if start == -1:
+            return None
+        raw_id = text[start:end]
+        state = self.backend.load_state()
+        matched_id = next(
+            (
+                exp.export_id
+                for exp in state.exports
+                if exp.export_id.lower() == raw_id.lower()
+            ),
+            CURRENT_QUEUE_EXPORT_ID
+            if raw_id.lower() == CURRENT_QUEUE_EXPORT_ID
+            else None,
+        )
+        if matched_id is None:
+            return None
+        return self.confirm_import(
+            export_id=matched_id, operation_id=operation_id, now=now
+        ).response
+
+    def _try_handle_disambiguation_reply(
+        self,
+        text: str,
+        *,
+        allow_contextual: bool,
+        now: datetime,
+        operation_id: str | None,
+        require_multi_when_implicit: bool = True,
+    ) -> AssistantResponse | None:
+        id_resp = self._resolve_explicit_export_id_reply(
+            text, now=now, operation_id=operation_id
+        )
+        if id_resp is not None:
+            return id_resp
+
+        choice = _parse_disambiguation_choice(text, allow_contextual=allow_contextual)
+        if choice is None:
+            return None
+
+        state = self.backend.load_state()
+        distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
+        if not allow_contextual and require_multi_when_implicit and len(distinct) <= 1:
+            return None
+
+        matched = _match_disambiguation_export(distinct, cards_by_id, choice)
+        if matched is not None:
+            return self.confirm_import(
+                export_id=matched.export_id, operation_id=operation_id, now=now
+            ).response
+
+        if not self._awaiting_import_disambiguation and not allow_contextual:
+            return None
+
+        q_size = _queue_size(state)
+        verified_link = self.backend.get_verified_csv_link()
+        msg = (
+            _build_disambiguation_options(distinct, cards_by_id)[1]
+            if distinct
+            else "Нет неподтверждённых выгрузок для закрытия."
+        )
+        return AssistantResponse(
+            message=msg,
+            wrote_state=False,
+            needs_clarification=bool(distinct),
+            queue_size=q_size,
+            csv_link=verified_link,
+        )
+
+    def _handle_partial_import_command(
+        self, *, unquoted_lower: str, now: datetime, operation_id: str | None
+    ) -> AssistantResponse | None:
+        partial_match = _IMPORT_PARTIAL_COUNT_RE.search(unquoted_lower)
+        if partial_match is not None:
+            imported_count = int(partial_match["imported"])
+            total_count = int(partial_match["total"])
+            if total_count > imported_count or re.search(
+                r"не\s+(?:знаю|помню)", unquoted_lower
+            ):
+                unknown_skip = max(1, total_count - imported_count)
+                return self.confirm_import(
+                    unknown_skip_count=unknown_skip, operation_id=operation_id, now=now
+                ).response
+
+        if _IMPORT_PARTIAL_UNKNOWN_RE.search(unquoted_lower) is not None:
+            state = self.backend.load_state()
+            q_size = _queue_size(state)
+            self._awaiting_import_disambiguation = False
+            self._pending_disambiguation_options = ()
+            return AssistantResponse(
+                message=(
+                    f"Вся очередь ({q_size} карточ.) сохранена без изменений: "
+                    "назовите пропущенные карточки (например: «Импортировал всё, "
+                    "кроме ...») или загрузите свежий снимок ReWord для сверки."
+                ),
+                wrote_state=False,
+                needs_clarification=True,
+                queue_size=q_size,
+                csv_link=self.backend.get_verified_csv_link(),
+            )
+
+        if re.search(r"не\s+(?:знаю|помню)", unquoted_lower) is not None:
+            return self.confirm_import(
+                unknown_skip_count=1, operation_id=operation_id, now=now
+            ).response
+        return None
+
     def _handle_import_command(
-        self, normalized: str, *, lower: str, now: datetime, operation_id: str | None
+        self,
+        normalized: str,
+        *,
+        unquoted_lower: str,
+        now: datetime,
+        operation_id: str | None,
     ) -> AssistantResponse:
         except_match = _CONFIRM_EXCEPT_RE.search(normalized)
         if except_match is not None:
-            raw_rest = except_match.group("rest")
+            raw_rest = except_match["rest"]
             skipped = tuple(
                 _clean_extracted_expr(part)
                 for part in _SKIP_SPLIT_RE.split(raw_rest)
@@ -1893,20 +2206,23 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 skipped_expressions=skipped, operation_id=operation_id, now=now
             ).response
 
-        partial_match = _IMPORT_PARTIAL_COUNT_RE.search(lower)
-        if partial_match is not None:
-            imported_count = int(partial_match.group("imported"))
-            total_count = int(partial_match.group("total"))
-            if total_count > imported_count or re.search(r"не\s+(?:знаю|помню)", lower):
-                unknown_skip = max(1, total_count - imported_count)
-                return self.confirm_import(
-                    unknown_skip_count=unknown_skip, operation_id=operation_id, now=now
-                ).response
+        partial_resp = self._handle_partial_import_command(
+            unquoted_lower=unquoted_lower, now=now, operation_id=operation_id
+        )
+        if partial_resp is not None:
+            return partial_resp
 
-        if re.search(r"не\s+(?:знаю|помню)", lower) is not None:
-            return self.confirm_import(
-                unknown_skip_count=1, operation_id=operation_id, now=now
-            ).response
+        after_prefix = _IMPORT_PREFIX_RE.sub("", normalized).strip()
+        if after_prefix and after_prefix.lower() != normalized.strip().lower():
+            disambig_resp = self._try_handle_disambiguation_reply(
+                after_prefix,
+                allow_contextual=True,
+                now=now,
+                operation_id=operation_id,
+                require_multi_when_implicit=False,
+            )
+            if disambig_resp is not None:
+                return disambig_resp
 
         return self.confirm_import(operation_id=operation_id, now=now).response
 
@@ -2210,7 +2526,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         confirm_specialized: bool = False,
     ) -> AddCardResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("add", self.chat_id, operation_id)
+        op_id = _new_op_id("add", operation_id)
 
         def _attempt() -> AddCardResponse:
             try:
@@ -2769,7 +3085,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> BatchAddResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("batch", self.chat_id, operation_id)
+        op_id = _new_op_id("batch", operation_id)
 
         def _attempt() -> BatchAddResponse:
             try:
@@ -3209,18 +3525,27 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         self, *, operation_id: str | None = None, now: datetime | None = None
     ) -> tuple[ExportRecord, AssistantResponse]:
         ts = _resolve_now(now)
-        op_id = _new_op_id("export", self.chat_id, operation_id)
+        op_id = _new_op_id("export", operation_id)
 
         def _attempt() -> tuple[ExportRecord, AssistantResponse]:
             state = self.backend.load_state()
-            if operation_id is not None and _find_history_entry(state, operation_id):
-                latest_export = state.exports[-1]
+            if operation_id is not None and (
+                existing_entry := _find_history_entry(state, operation_id)
+            ):
+                original_export = next(
+                    (
+                        exp
+                        for exp in state.exports
+                        if exp.export_id == existing_entry.version_id
+                    ),
+                    state.exports[-1],
+                )
                 q_size = _queue_size(state)
                 link = self.backend.get_verified_csv_link()
-                return latest_export, AssistantResponse(
+                return original_export, AssistantResponse(
                     message=(
                         "Выгрузка уже зафиксирована "
-                        f"({len(latest_export.items)} карточ.)."
+                        f"({len(original_export.items)} карточ.)."
                     ),
                     wrote_state=False,
                     queue_size=q_size,
@@ -3239,6 +3564,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 timestamp=ts,
                 chat_id=self.chat_id,
                 summary=f"Выгрузка очереди ({len(queued)} карточ.).",
+                version_id=export_rec.export_id,
             )
             committed = self.backend.commit_state(
                 replace(
@@ -3278,7 +3604,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> ConfirmImportResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("confirm", self.chat_id, operation_id)
+        op_id = _new_op_id("confirm", operation_id)
 
         def _attempt() -> ConfirmImportResponse:
             state = self.backend.load_state()
@@ -3337,7 +3663,14 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 now=ts,
             )
 
-        return self._run_with_optimistic_retry(_attempt)
+        result = self._run_with_optimistic_retry(_attempt)
+        if result.response.needs_clarification and result.disambiguation_options:
+            self._awaiting_import_disambiguation = True
+            self._pending_disambiguation_options = result.disambiguation_options
+        elif result.response.wrote_state or not result.response.needs_clarification:
+            self._awaiting_import_disambiguation = False
+            self._pending_disambiguation_options = ()
+        return result
 
     @staticmethod
     def _update_exports_after_confirm(
@@ -3533,6 +3866,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 csv_link=csv_link,
                 csv_stale=csv_stale,
                 warnings=warnings,
+                routed_to_review=routed,
             ),
             confirmed_count=confirmed_count,
             remaining_count=remaining_count,
@@ -3553,7 +3887,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> EditCardResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("edit", self.chat_id, operation_id)
+        op_id = _new_op_id("edit", operation_id)
 
         def _attempt() -> EditCardResponse:
             state = self.backend.load_state()
@@ -3793,7 +4127,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> AssistantResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("remove", self.chat_id, operation_id)
+        op_id = _new_op_id("remove", operation_id)
 
         def _attempt() -> AssistantResponse:
             state = self.backend.load_state()
@@ -3895,7 +4229,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         self, *, operation_id: str | None = None, now: datetime | None = None
     ) -> AssistantResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("undo", self.chat_id, operation_id)
+        op_id = _new_op_id("undo", operation_id)
 
         def _attempt() -> AssistantResponse:
             state = self.backend.load_state()
@@ -4042,7 +4376,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> SnapshotUploadResponse:
         ts = _resolve_now(now)
         try:
-            candidate = load_sqlite_snapshot(
+            loaded_candidate = load_sqlite_snapshot(
                 db_path, snapshot_id=snapshot_id, file_id=f"pending-{snapshot_id}"
             )
         except (CorruptedSnapshotError, SnapshotError) as exc:
@@ -4064,6 +4398,17 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             q_size = _queue_size(state)
             verified_link = self.backend.get_verified_csv_link()
             current_active = _active_snapshot(state)
+            candidate = loaded_candidate
+            if any(
+                s.snapshot_id == candidate.snapshot_id and s.sha256 != candidate.sha256
+                for s in state.snapshots
+            ):
+                disambiguated_id = f"{snapshot_id}-{candidate.sha256[:8]}"
+                candidate = replace(
+                    candidate,
+                    snapshot_id=disambiguated_id,
+                    file_id=f"pending-{disambiguated_id}",
+                )
             try:
                 ingest_result = ingest_snapshot(
                     candidate,
@@ -4401,7 +4746,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> ReviewDecisionResult:
         ts = _resolve_now(now)
-        op_id = _new_op_id("review-decision", self.chat_id, operation_id)
+        op_id = _new_op_id("review-decision", operation_id)
 
         def _attempt() -> ReviewDecisionResult:
             state = self.backend.load_state()
@@ -4480,7 +4825,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> AssistantResponse:
         ts = _resolve_now(now)
-        op_id = _new_op_id("ignore", self.chat_id, operation_id)
+        op_id = _new_op_id("ignore", operation_id)
 
         def _attempt() -> AssistantResponse:
             state = self.backend.load_state()
@@ -4558,7 +4903,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         if not explicit_command or not observations:
             return observations
 
-        op_id = _new_op_id("speech", self.chat_id, operation_id)
+        op_id = _new_op_id("speech", operation_id)
 
         def _attempt() -> tuple[SpeechObservation, ...]:
             state = self.backend.load_state()

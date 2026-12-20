@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import os
 import threading
@@ -92,6 +93,12 @@ _CSV_NAME = "ReWord.csv"
 _STALE_SNAPSHOT_DAYS = 30
 _STATE_CHUNK_LIMIT = 45_000
 _MIN_SETTINGS_ROW_LEN = 2
+_ALLOWED_CLIENT_CLASSES: frozenset[str] = frozenset({
+    "chatgpt-ios",
+    "chatgpt-web",
+    "engl-project",
+    "codex-desktop",
+})
 
 _TRANSIENT_HTTP_STATUSES = frozenset({
     HTTPStatus.TOO_MANY_REQUESTS,
@@ -320,10 +327,14 @@ def _decode_payload(raw: JsonValue) -> CardPayload:
     )
 
 
+def _sanitize_client_class(chat_id: str) -> str:
+    return chat_id if chat_id in _ALLOWED_CLIENT_CLASSES else ""
+
+
 def _encode_context(ctx: EncounterContext | None) -> dict[str, str] | None:
     if ctx is None:
         return None
-    return {"topic": ctx.topic, "phrase": ctx.phrase, "chat_id": ctx.chat_id}
+    return {"topic": ctx.topic, "phrase": ctx.phrase}
 
 
 def _decode_context(raw: JsonValue) -> EncounterContext | None:
@@ -333,7 +344,7 @@ def _decode_context(raw: JsonValue) -> EncounterContext | None:
     return EncounterContext(
         topic=expect_str(obj["topic"], context="topic"),
         phrase=expect_str(obj["phrase"], context="phrase"),
-        chat_id=expect_str(obj["chat_id"], context="chat_id"),
+        chat_id="",
     )
 
 
@@ -439,8 +450,7 @@ def _encode_card(card: QueueCard) -> dict[str, object]:
         "created_at": card.created_at.isoformat(),
         "updated_at": card.updated_at.isoformat(),
         "extra_contexts": [
-            {"topic": ctx.topic, "phrase": ctx.phrase, "chat_id": ctx.chat_id}
-            for ctx in card.extra_contexts
+            {"topic": ctx.topic, "phrase": ctx.phrase} for ctx in card.extra_contexts
         ],
     }
 
@@ -578,7 +588,7 @@ def _encode_history_entry(entry: HistoryEntry) -> dict[str, object]:
         "operation_id": entry.operation_id,
         "action": str(entry.action),
         "timestamp": entry.timestamp.isoformat(),
-        "chat_id": entry.chat_id,
+        "chat_id": _sanitize_client_class(entry.chat_id),
         "summary": entry.summary,
         "card_id": entry.card_id,
         "version_id": entry.version_id,
@@ -596,7 +606,7 @@ def _decode_history_entry(raw: JsonValue) -> HistoryEntry:
         operation_id=expect_str(obj["operation_id"], context="operation_id"),
         action=HistoryAction(expect_str(obj["action"], context="action")),
         timestamp=_parse_dt(obj["timestamp"], context="timestamp"),
-        chat_id=expect_str(obj["chat_id"], context="chat_id"),
+        chat_id=_expect_opt_str(obj.get("chat_id"), context="chat_id") or "",
         summary=expect_str(obj["summary"], context="summary"),
         card_id=_expect_opt_str(obj["card_id"], context="card_id"),
         version_id=_expect_opt_str(obj["version_id"], context="version_id"),
@@ -662,7 +672,7 @@ def _encode_speech_observation(obs: SpeechObservation) -> dict[str, object]:
         "user_pattern": obs.user_pattern,
         "natural_us_variant": obs.natural_us_variant,
         "recorded_at": obs.recorded_at.isoformat(),
-        "source_chat_id": obs.source_chat_id,
+        "source_chat_id": _sanitize_client_class(obs.source_chat_id),
     }
 
 
@@ -679,7 +689,9 @@ def _decode_speech_observation(raw: JsonValue) -> SpeechObservation:
             obj["natural_us_variant"], context="natural_us_variant"
         ),
         recorded_at=_parse_dt(obj["recorded_at"], context="recorded_at"),
-        source_chat_id=expect_str(obj["source_chat_id"], context="source_chat_id"),
+        source_chat_id=(
+            _expect_opt_str(obj.get("source_chat_id"), context="source_chat_id") or ""
+        ),
     )
 
 
@@ -992,14 +1004,64 @@ def _to_drive_resource(meta: _DriveFileMeta) -> DriveResource:
     )
 
 
+def _extract_actual_revision(body: bytes, *, fallback: int) -> int:
+    if not body:
+        return fallback
+    try:
+        parsed = expect_object(parse_json(body.decode("utf-8")), context="412_body")
+    except JsonSyntaxError, UnicodeDecodeError:
+        return fallback
+    err_val = parsed.get("error")
+    if isinstance(err_val, dict):
+        actual_val = err_val.get("actual_revision")
+        if isinstance(actual_val, int) and not isinstance(actual_val, bool):
+            return actual_val
+    actual_top = parsed.get("actual_revision")
+    if isinstance(actual_top, int) and not isinstance(actual_top, bool):
+        return actual_top
+    return fallback
+
+
+def _row_counts_for_state(state: WorkspaceState) -> dict[str, int]:
+    sheet_rows = build_sheet_rows(state)
+    updated_at = (
+        sheet_rows["Settings"][0]["updated_at"]
+        if sheet_rows["Settings"]
+        else datetime.now(tz=UTC).isoformat()
+    )
+    serialized_state = _serialize_workspace_state(state)
+    settings_extras = _build_state_settings_rows(
+        state.revision, serialized_state, updated_at
+    )
+    counts: dict[str, int] = {}
+    for name in SHEET_NAMES:
+        row_len = len(sheet_rows[name])
+        if name == "Settings":
+            row_len += len(settings_extras)
+        counts[name] = 1 + row_len
+    return counts
+
+
 class _GoogleApiClient:
     """Low-level Google Drive v3 and Sheets v4 JSON/media HTTP helper."""
 
     def __init__(self, transport: HttpTransport) -> None:
         self._transport = transport
+        self._row_counts_lock = threading.RLock()
+        self._sheet_row_counts: dict[str, dict[str, int]] = {}
+
+    def record_row_counts(self, spreadsheet_id: str, counts: Mapping[str, int]) -> None:
+        with self._row_counts_lock:
+            existing = self._sheet_row_counts.setdefault(spreadsheet_id, {})
+            for name, count in counts.items():
+                existing[name] = max(existing.get(name, 0), count)
 
     def send_checked(
-        self, request: HttpRequest, *, resource_label: str = "resource"
+        self,
+        request: HttpRequest,
+        *,
+        resource_label: str = "resource",
+        expected_revision: int | None = None,
     ) -> HttpResponse:
         try:
             response = self._transport.send(request)
@@ -1010,6 +1072,15 @@ class _GoogleApiClient:
 
         if response.status_code in _TRANSIENT_HTTP_STATUSES:
             raise DriveUnavailableError.unavailable()
+        if response.status_code == HTTPStatus.PRECONDITION_FAILED:
+            fallback = expected_revision + 1 if expected_revision is not None else 0
+            actual_rev = _extract_actual_revision(response.body, fallback=fallback)
+            expected = (
+                expected_revision
+                if expected_revision is not None
+                else max(0, actual_rev - 1)
+            )
+            raise OptimisticLockError.conflict(expected, actual_rev)
         if response.status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
             raise ResourceIntegrityError.owner_changed(resource_label)
         if response.status_code == HTTPStatus.NOT_FOUND:
@@ -1203,12 +1274,43 @@ class _GoogleApiClient:
                 continue
             key = expect_str(row[0], context="setting_key")
             val = expect_str(row[1], context="setting_value")
-            if key == "setting_key" and val == "setting_value":
+            if (key == "setting_key" and val == "setting_value") or not key:
                 continue
             settings[key] = val
+        self.record_row_counts(spreadsheet_id, {"Settings": len(raw_values)})
         return settings
 
-    def sheets_write_state(self, spreadsheet_id: str, state: WorkspaceState) -> None:
+    @staticmethod
+    def _build_batch_value_ranges(
+        sheet_rows: Mapping[str, list[dict[str, str]]], merged_prev: Mapping[str, int]
+    ) -> tuple[list[dict[str, object]], dict[str, int]]:
+        new_row_counts: dict[str, int] = {}
+        value_ranges: list[dict[str, object]] = []
+        for name in SHEET_NAMES:
+            columns = _SHEET_COLUMNS[name]
+            values: list[list[str]] = [list(columns)]
+            values.extend([row[col] for col in columns] for row in sheet_rows[name])
+            actual_rows = len(values)
+            new_row_counts[name] = actual_rows
+            prev_rows = merged_prev.get(name, 0)
+            if prev_rows > actual_rows:
+                empty_row = [""] * len(columns)
+                values.extend(list(empty_row) for _ in range(prev_rows - actual_rows))
+            value_ranges.append({
+                "range": f"{name}!A1",
+                "majorDimension": "ROWS",
+                "values": values,
+            })
+        return value_ranges, new_row_counts
+
+    def sheets_write_state(
+        self,
+        spreadsheet_id: str,
+        state: WorkspaceState,
+        *,
+        expected_revision: int | None = None,
+        previous_row_counts: Mapping[str, int] | None = None,
+    ) -> None:
         encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
         sheet_rows = build_sheet_rows(state)
         updated_at = (
@@ -1217,33 +1319,39 @@ class _GoogleApiClient:
             else datetime.now(tz=UTC).isoformat()
         )
         serialized_state = _serialize_workspace_state(state)
-        settings_extras = _build_state_settings_rows(
-            state.revision, serialized_state, updated_at
-        )
-        sheet_rows["Settings"] = [*sheet_rows["Settings"], *settings_extras]
+        sheet_rows["Settings"] = [
+            *sheet_rows["Settings"],
+            *_build_state_settings_rows(state.revision, serialized_state, updated_at),
+        ]
 
-        self.send_json(
-            "POST",
-            f"{_SHEETS_BASE_URL}/{encoded_id}/values:batchClear",
-            payload={"ranges": [f"{name}!A:Z" for name in SHEET_NAMES]},
-            resource_label=_DATABASE_NAME,
+        with self._row_counts_lock:
+            merged_prev: dict[str, int] = dict(
+                self._sheet_row_counts.get(spreadsheet_id, {})
+            )
+        if previous_row_counts is not None:
+            for name, count in previous_row_counts.items():
+                merged_prev[name] = max(merged_prev.get(name, 0), count)
+
+        value_ranges, new_row_counts = self._build_batch_value_ranges(
+            sheet_rows, merged_prev
         )
-        value_ranges: list[dict[str, object]] = []
-        for name in SHEET_NAMES:
-            columns = _SHEET_COLUMNS[name]
-            values: list[list[str]] = [list(columns)]
-            values.extend([row[col] for col in columns] for row in sheet_rows[name])
-            value_ranges.append({
-                "range": f"{name}!A1",
-                "majorDimension": "ROWS",
-                "values": values,
-            })
-        self.send_json(
-            "POST",
-            f"{_SHEETS_BASE_URL}/{encoded_id}/values:batchUpdate",
-            payload={"valueInputOption": "RAW", "data": value_ranges},
+        headers: dict[str, str] = {"Content-Type": "application/json; charset=utf-8"}
+        if expected_revision is not None:
+            headers["X-Expected-Revision"] = str(expected_revision)
+        payload: dict[str, object] = {"valueInputOption": "RAW", "data": value_ranges}
+        body = json_dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_checked(
+            HttpRequest(
+                method="POST",
+                url=f"{_SHEETS_BASE_URL}/{encoded_id}/values:batchUpdate",
+                headers=headers,
+                body=body,
+            ),
             resource_label=_DATABASE_NAME,
+            expected_revision=expected_revision,
         )
+        with self._row_counts_lock:
+            self._sheet_row_counts[spreadsheet_id] = new_row_counts
 
 
 def _build_state_settings_rows(
@@ -1420,9 +1528,9 @@ class GoogleDriveSheetsBackend:
                 allow_missing=True,
             )
 
-    def _resolve_root_folder(
-        self, *, owner: str, preferred_folder_id: str | None
-    ) -> tuple[_DriveFileMeta, bool]:
+    def _find_existing_root_folder(
+        self, *, owner: str | None, preferred_folder_id: str | None
+    ) -> _DriveFileMeta | None:
         if preferred_folder_id is not None:
             meta = self._api.drive_get_meta(
                 preferred_folder_id,
@@ -1431,9 +1539,9 @@ class GoogleDriveSheetsBackend:
             )
             if meta is None or meta.trashed or meta.mime_type != _FOLDER_MIME:
                 raise ResourceIntegrityError.invalid_preferred_folder()
-            if meta.owner != owner:
+            if owner is not None and meta.owner != owner:
                 raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
-            return meta, False
+            return meta
 
         query = (
             f"name = '{_WORKSPACE_FOLDER_NAME}' and mimeType = '{_FOLDER_MIME}' "
@@ -1444,14 +1552,137 @@ class GoogleDriveSheetsBackend:
             raise AmbiguousWorkspaceError.multiple_folders()
         if len(candidates) == 1:
             folder = candidates[0]
-            if folder.owner != owner:
+            if owner is not None and folder.owner != owner:
                 raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
-            return folder, False
+            return folder
+        return None
+
+    def _resolve_root_folder(
+        self, *, owner: str, preferred_folder_id: str | None
+    ) -> tuple[_DriveFileMeta, bool]:
+        existing = self._find_existing_root_folder(
+            owner=owner, preferred_folder_id=preferred_folder_id
+        )
+        if existing is not None:
+            return existing, False
 
         created = self._api.drive_create_metadata(
             name=_WORKSPACE_FOLDER_NAME, mime_type=_FOLDER_MIME, parents=()
         )
         return created, True
+
+    def _discover_named_database(
+        self, *, named: Sequence[_DriveFileMeta], owner: str | None
+    ) -> tuple[_DriveFileMeta, WorkspaceState | None]:
+        if len(named) > 1:
+            raise AmbiguousWorkspaceError.multiple_resources(_DATABASE_NAME)
+        db_meta = named[0]
+        if owner is not None and db_meta.owner != owner:
+            raise ResourceIntegrityError.owner_changed(_DATABASE_NAME)
+        settings_map = self._api.sheets_read_settings(db_meta.file_id)
+        serialized = _extract_serialized_state(settings_map)
+        if serialized is None:
+            return db_meta, None
+        loaded = _deserialize_workspace_state(serialized)
+        self._api.record_row_counts(db_meta.file_id, _row_counts_for_state(loaded))
+        return db_meta, loaded
+
+    def _read_matching_renamed_database(
+        self, candidate: _DriveFileMeta, *, folder_id: str, owner: str | None
+    ) -> tuple[_DriveFileMeta, WorkspaceState] | None:
+        try:
+            settings_map = self._api.sheets_read_settings(candidate.file_id)
+        except (
+            DriveUnavailableError,
+            ResourceIntegrityError,
+            DatabaseRecoveryRequiredError,
+        ):
+            raise
+        except WorkspaceError:
+            return None
+        if settings_map.get("workspace_folder_id") != folder_id:
+            return None
+        if owner is not None and candidate.owner != owner:
+            raise ResourceIntegrityError.owner_changed(_DATABASE_NAME)
+        serialized = _extract_serialized_state(settings_map)
+        if serialized is None:
+            raise DatabaseRecoveryRequiredError.corrupted()
+        loaded = _deserialize_workspace_state(serialized)
+        self._api.record_row_counts(candidate.file_id, _row_counts_for_state(loaded))
+        return candidate, loaded
+
+    def _discover_database_spreadsheet(
+        self, *, folder_id: str, owner: str | None, children: Sequence[_DriveFileMeta]
+    ) -> tuple[_DriveFileMeta, WorkspaceState | None] | None:
+        spreadsheets = [
+            item
+            for item in children
+            if not item.trashed and item.mime_type == _SPREADSHEET_MIME
+        ]
+        if not spreadsheets:
+            return None
+
+        named = [item for item in spreadsheets if item.name == _DATABASE_NAME]
+        if named:
+            return self._discover_named_database(named=named, owner=owner)
+
+        matches = [
+            found
+            for candidate in spreadsheets
+            if (
+                found := self._read_matching_renamed_database(
+                    candidate, folder_id=folder_id, owner=owner
+                )
+            )
+            is not None
+        ]
+        if len(matches) > 1:
+            raise AmbiguousWorkspaceError.multiple_resources(_DATABASE_NAME)
+        return matches[0] if matches else None
+
+    def _connect_existing_unlocked(
+        self, *, owner: str | None, preferred_folder_id: str | None
+    ) -> WorkspaceState | None:
+        self._require_available()
+        if self.faults.database_corrupted:
+            raise DatabaseRecoveryRequiredError.corrupted()
+
+        folder = self._find_existing_root_folder(
+            owner=owner, preferred_folder_id=preferred_folder_id
+        )
+        if folder is None:
+            return None
+
+        children = self._api.drive_list(
+            f"'{folder.file_id}' in parents and trashed = false"
+        )
+        discovered = self._discover_database_spreadsheet(
+            folder_id=folder.file_id, owner=owner, children=children
+        )
+        if discovered is None:
+            return None
+        _, loaded = discovered
+        if loaded is None:
+            raise DatabaseRecoveryRequiredError.corrupted()
+
+        self._root_parents = folder.parents
+        self._settings = loaded.settings
+        self.verify_resource_guards()
+        return loaded
+
+    def connect_existing(
+        self, *, owner: str = "user@example.com", preferred_folder_id: str | None = None
+    ) -> WorkspaceState | None:
+        """Discover an existing workspace in read-only mode without creating files.
+
+        Returns:
+            Loaded workspace state when found, or None when no workspace exists yet.
+
+        """
+        with self._lock:
+            return self._connect_existing_unlocked(
+                owner=owner, preferred_folder_id=preferred_folder_id
+            )
 
     def _resolve_or_create_child(
         self,
@@ -1491,14 +1722,21 @@ class GoogleDriveSheetsBackend:
         serialized = _extract_serialized_state(settings_map)
         if serialized is None:
             raise DatabaseRecoveryRequiredError.corrupted()
-        return _deserialize_workspace_state(serialized)
+        state = _deserialize_workspace_state(serialized)
+        self._api.record_row_counts(settings.database_id, _row_counts_for_state(state))
+        return state
 
     def _persist_settings_in_place(
         self, new_settings: WorkspaceSettings
     ) -> WorkspaceState:
         current = self._load_state_unlocked()
         updated = replace(current, settings=new_settings)
-        self._api.sheets_write_state(new_settings.database_id, updated)
+        self._api.sheets_write_state(
+            new_settings.database_id,
+            updated,
+            expected_revision=current.revision,
+            previous_row_counts=_row_counts_for_state(current),
+        )
         self._settings = new_settings
         if self._version_history:
             self._version_history[-1] = updated
@@ -1524,27 +1762,97 @@ class GoogleDriveSheetsBackend:
             return False
         return True
 
+    def _resolve_child_by_id_or_name(
+        self,
+        *,
+        folder_id: str,
+        owner: str,
+        spec: tuple[str, str, str | None],
+        children_by_id: Mapping[str, _DriveFileMeta],
+    ) -> tuple[_DriveFileMeta, bool]:
+        name, mime_type, known_id = spec
+        if known_id is not None:
+            known = children_by_id.get(known_id)
+            if known is not None and not known.trashed and known.mime_type == mime_type:
+                for sibling in children_by_id.values():
+                    if (
+                        not sibling.trashed
+                        and sibling.name == name
+                        and sibling.mime_type == mime_type
+                        and sibling.file_id != known_id
+                    ):
+                        raise ResourceIntegrityError.id_swapped(name)
+                if known.owner != owner:
+                    raise ResourceIntegrityError.owner_changed(name)
+                return known, False
+        return self._resolve_or_create_child(
+            folder_id=folder_id,
+            name=name,
+            mime_type=mime_type,
+            owner=owner,
+            children=tuple(children_by_id.values()),
+        )
+
     def _resolve_workspace_children(
         self, *, folder_id: str, owner: str
     ) -> tuple[dict[str, _DriveFileMeta], dict[str, bool], list[str], list[str]]:
         children = self._api.drive_list(f"'{folder_id}' in parents and trashed = false")
-        specs = (
-            (_BACKUP_FOLDER_NAME, _FOLDER_MIME),
-            (_ARCHIVE_FOLDER_NAME, _FOLDER_MIME),
-            (_DATABASE_NAME, _SPREADSHEET_MIME),
-            (_CSV_NAME, _CSV_MIME),
+        children_by_id = {c.file_id: c for c in children if not c.trashed}
+        discovered = self._discover_database_spreadsheet(
+            folder_id=folder_id, owner=owner, children=children
         )
+        known_settings = (
+            discovered[1].settings
+            if discovered is not None and discovered[1] is not None
+            else None
+        )
+
         resolved: dict[str, _DriveFileMeta] = {}
         created_flags: dict[str, bool] = {}
         created: list[str] = []
         existing: list[str] = []
-        for name, mime_type in specs:
-            child_meta, was_created = self._resolve_or_create_child(
+
+        if discovered is not None:
+            db_meta, _ = discovered
+            resolved[_DATABASE_NAME] = db_meta
+            created_flags[_DATABASE_NAME] = False
+            existing.append(_DATABASE_NAME)
+        else:
+            db_meta, db_created = self._resolve_or_create_child(
                 folder_id=folder_id,
-                name=name,
-                mime_type=mime_type,
+                name=_DATABASE_NAME,
+                mime_type=_SPREADSHEET_MIME,
                 owner=owner,
                 children=children,
+            )
+            resolved[_DATABASE_NAME] = db_meta
+            created_flags[_DATABASE_NAME] = db_created
+            (created if db_created else existing).append(_DATABASE_NAME)
+
+        specs = (
+            (
+                _BACKUP_FOLDER_NAME,
+                _FOLDER_MIME,
+                known_settings.backup_folder_id if known_settings else None,
+            ),
+            (
+                _ARCHIVE_FOLDER_NAME,
+                _FOLDER_MIME,
+                known_settings.archive_folder_id if known_settings else None,
+            ),
+            (
+                _CSV_NAME,
+                _CSV_MIME,
+                known_settings.csv_file_id if known_settings else None,
+            ),
+        )
+        for spec in specs:
+            name = spec[0]
+            child_meta, was_created = self._resolve_child_by_id_or_name(
+                folder_id=folder_id,
+                owner=owner,
+                spec=spec,
+                children_by_id=children_by_id,
             )
             resolved[name] = child_meta
             created_flags[name] = was_created
@@ -1619,6 +1927,8 @@ class GoogleDriveSheetsBackend:
             serialized = _extract_serialized_state(settings_map)
             if serialized is not None:
                 loaded = _deserialize_workspace_state(serialized)
+                prev_counts = _row_counts_for_state(loaded)
+                self._api.record_row_counts(db_id, prev_counts)
                 merged_settings = replace(
                     loaded.settings,
                     folder_id=settings.folder_id,
@@ -1631,7 +1941,12 @@ class GoogleDriveSheetsBackend:
                 )
                 state = replace(loaded, settings=merged_settings)
                 if merged_settings != loaded.settings:
-                    self._api.sheets_write_state(db_id, state)
+                    self._api.sheets_write_state(
+                        db_id,
+                        state,
+                        expected_revision=loaded.revision,
+                        previous_row_counts=prev_counts,
+                    )
                 self._settings = state.settings
                 self._version_history.append(state)
                 return state
@@ -1676,14 +1991,30 @@ class GoogleDriveSheetsBackend:
             if expected != remote_revision:
                 raise OptimisticLockError.conflict(expected, remote_revision)
 
+            prev_counts: dict[str, int] | None = None
+            prev_serialized = _extract_serialized_state(settings_map)
+            if prev_serialized is not None:
+                prev_counts = _row_counts_for_state(
+                    _deserialize_workspace_state(prev_serialized)
+                )
+
             committed = replace(state, revision=remote_revision + 1)
-            self._api.sheets_write_state(settings.database_id, committed)
+            self._api.sheets_write_state(
+                settings.database_id,
+                committed,
+                expected_revision=expected,
+                previous_row_counts=prev_counts,
+            )
             self._settings = committed.settings
             self._version_history.append(committed)
             if self.faults.fail_after_state_commit:
                 self.faults.fail_after_state_commit = False
                 raise LostWriteResponseError.after_commit(committed.revision)
             return committed
+
+    def _try_persist_settings_in_place(self, new_settings: WorkspaceSettings) -> None:
+        with contextlib.suppress(OptimisticLockError):
+            self._persist_settings_in_place(new_settings)
 
     def write_csv(self, csv_text: str, *, queue_revision: int) -> str:
         with self._lock:
@@ -1695,19 +2026,19 @@ class GoogleDriveSheetsBackend:
                 resource_label=_CSV_NAME,
             )
             if csv_meta is None or csv_meta.trashed:
-                self._persist_settings_in_place(
+                self._try_persist_settings_in_place(
                     replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
                 )
                 raise CsvWriteError.missing()
 
             if self.faults.fail_csv_write:
-                self._persist_settings_in_place(
+                self._try_persist_settings_in_place(
                     replace(state.settings, csv_sync_state=CsvSyncState.STALE)
                 )
                 raise CsvWriteError.write_failed()
 
             if queue_revision < state.revision:
-                self._persist_settings_in_place(
+                self._try_persist_settings_in_place(
                     replace(state.settings, csv_sync_state=CsvSyncState.STALE)
                 )
                 raise CsvWriteError.stale_revision(queue_revision, state.revision)
@@ -1724,24 +2055,29 @@ class GoogleDriveSheetsBackend:
                     state.settings.csv_file_id, resource_label=_CSV_NAME
                 ).decode("utf-8")
             except WorkspaceError as exc:
-                self._persist_settings_in_place(
+                self._try_persist_settings_in_place(
                     replace(state.settings, csv_sync_state=CsvSyncState.STALE)
                 )
                 raise CsvWriteError.write_failed() from exc
 
             if compute_csv_sha256(downloaded) != expected_hash:
-                self._persist_settings_in_place(
+                self._try_persist_settings_in_place(
                     replace(state.settings, csv_sync_state=CsvSyncState.UNVERIFIED)
                 )
                 raise CsvWriteError.verification_mismatch()
 
-            self._persist_settings_in_place(
-                replace(
-                    state.settings,
-                    csv_sync_state=CsvSyncState.SYNCED,
-                    last_synced_queue_hash=expected_hash,
+            try:
+                self._persist_settings_in_place(
+                    replace(
+                        state.settings,
+                        csv_sync_state=CsvSyncState.SYNCED,
+                        last_synced_queue_hash=expected_hash,
+                    )
                 )
-            )
+            except OptimisticLockError as exc:
+                raise CsvWriteError.stale_revision(
+                    queue_revision, exc.actual_revision
+                ) from exc
             return state.settings.csv_link
 
     def rebuild_csv(self) -> str:
@@ -1787,6 +2123,46 @@ class GoogleDriveSheetsBackend:
             link = self.rebuild_csv()
             return link, link_changed
 
+    def _verify_restore_targets(
+        self, target: WorkspaceState
+    ) -> tuple[_DriveFileMeta | None, dict[str, int] | None]:
+        folder_meta = self._api.drive_get_meta(
+            target.settings.folder_id,
+            allow_not_found=True,
+            resource_label=_WORKSPACE_FOLDER_NAME,
+        )
+        if folder_meta is None or folder_meta.trashed:
+            raise DatabaseRecoveryRequiredError.missing()
+        if folder_meta.owner != target.settings.folder_owner:
+            raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
+        if self._root_parents is not None and folder_meta.parents != self._root_parents:
+            raise ResourceIntegrityError.moved_outside_workspace(_WORKSPACE_FOLDER_NAME)
+
+        db_meta = self._api.drive_get_meta(
+            target.settings.database_id,
+            allow_not_found=True,
+            resource_label=_DATABASE_NAME,
+        )
+        if db_meta is None:
+            return None, None
+        if db_meta.owner != target.settings.folder_owner:
+            raise ResourceIntegrityError.owner_changed(_DATABASE_NAME)
+        if target.settings.folder_id not in db_meta.parents:
+            raise ResourceIntegrityError.moved_outside_workspace(_DATABASE_NAME)
+
+        prev_counts: dict[str, int] | None = None
+        try:
+            settings_map = self._api.sheets_read_settings(target.settings.database_id)
+        except WorkspaceError:
+            settings_map = {}
+        prev_serialized = _extract_serialized_state(settings_map)
+        if prev_serialized is not None:
+            with contextlib.suppress(WorkspaceError):
+                prev_counts = _row_counts_for_state(
+                    _deserialize_workspace_state(prev_serialized)
+                )
+        return db_meta, prev_counts
+
     def restore_database_from_version(
         self, version_index: int = -1, *, confirmed: bool
     ) -> WorkspaceState:
@@ -1799,11 +2175,7 @@ class GoogleDriveSheetsBackend:
             except IndexError as exc:
                 raise DatabaseRecoveryRequiredError.no_version(version_index) from exc
 
-            db_meta = self._api.drive_get_meta(
-                target.settings.database_id,
-                allow_not_found=True,
-                resource_label=_DATABASE_NAME,
-            )
+            db_meta, prev_counts = self._verify_restore_targets(target)
             db_id = target.settings.database_id
             if db_meta is None:
                 recreated = self._api.drive_create_metadata(
@@ -1822,7 +2194,9 @@ class GoogleDriveSheetsBackend:
             restored = replace(
                 target, settings=replace(target.settings, database_id=db_id)
             )
-            self._api.sheets_write_state(db_id, restored)
+            self._api.sheets_write_state(
+                db_id, restored, previous_row_counts=prev_counts
+            )
             self._settings = restored.settings
             self._version_history.append(restored)
             return restored
@@ -1886,6 +2260,34 @@ class GoogleDriveSheetsBackend:
                     warnings=("Google Drive is unavailable",),
                 )
             if self._settings is None:
+                try:
+                    discovered = self._connect_existing_unlocked(
+                        owner=None, preferred_folder_id=None
+                    )
+                except WorkspaceError as exc:
+                    return WorkspaceStatus(
+                        db_available=False,
+                        csv_sync_state=CsvSyncState.UNVERIFIED,
+                        csv_link=None,
+                        queue_size=0,
+                        active_snapshot_id=None,
+                        snapshot_age_days=None,
+                        snapshot_missing=True,
+                        warnings=(str(exc),),
+                    )
+                if discovered is None:
+                    return WorkspaceStatus(
+                        db_available=False,
+                        csv_sync_state=CsvSyncState.MISSING,
+                        csv_link=None,
+                        queue_size=0,
+                        active_snapshot_id=None,
+                        snapshot_age_days=None,
+                        snapshot_missing=True,
+                        warnings=("Workspace is not initialized",),
+                    )
+            settings = self._settings
+            if settings is None:
                 return WorkspaceStatus(
                     db_available=False,
                     csv_sync_state=CsvSyncState.MISSING,
@@ -1905,9 +2307,9 @@ class GoogleDriveSheetsBackend:
                     csv_sync_state=CsvSyncState.UNVERIFIED,
                     csv_link=None,
                     queue_size=0,
-                    active_snapshot_id=self._settings.active_snapshot_id,
+                    active_snapshot_id=settings.active_snapshot_id,
                     snapshot_age_days=None,
-                    snapshot_missing=self._settings.active_snapshot_id is None,
+                    snapshot_missing=settings.active_snapshot_id is None,
                     warnings=(str(exc),),
                 )
 

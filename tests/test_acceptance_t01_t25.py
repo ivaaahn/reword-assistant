@@ -189,8 +189,8 @@ def _verify_pilot_disambiguation_and_confirm(
     assert len(iphone_chat_2.get_queue()) == _TWO
     assert len(export_rec.items) == _TWO
 
-    # F8: two distinct deliveries exist (1 vs 2), so plain "Импортировал" asks
-    # disambiguation and keeps queue intact.
+    # F8: two distinct deliveries exist (1 vs 2), so plain import prompt asks
+    # disambiguation and keeps queue intact; replying "all 2" confirms via chat.
     ambig_nl = iphone_chat_1.handle_message(
         "Импортировал", now=_NOW + timedelta(minutes=3)
     )
@@ -198,21 +198,15 @@ def _verify_pilot_disambiguation_and_confirm(
     assert ambig_nl.needs_clarification is True
     assert ambig_nl.queue_size == _TWO
 
-    ambig_struct = iphone_chat_1.confirm_import(now=_NOW + timedelta(minutes=3))
-    assert ambig_struct.response.needs_clarification is True
-    assert ambig_struct.response.wrote_state is False
-    assert len(ambig_struct.disambiguation_options) == _TWO
-    assert ambig_struct.remaining_count == _TWO
-
-    confirm1 = iphone_chat_1.confirm_import(
-        export_id=export_rec.export_id,
+    confirm1 = iphone_chat_1.handle_message(
+        "\u0412\u0441\u0435 2",
         operation_id="pilot-confirm-1",
         now=_NOW + timedelta(minutes=4),
     )
-    assert confirm1.confirmed_count == _TWO
-    assert confirm1.remaining_count == 0
-    assert confirm1.response.wrote_state is True
-    assert confirm1.response.csv_link == permanent_link
+    assert confirm1.wrote_state is True
+    assert confirm1.needs_clarification is False
+    assert confirm1.queue_size == 0
+    assert confirm1.csv_link == permanent_link
     confirmed_exp = next(
         e for e in backend.load_state().exports if e.export_id == export_rec.export_id
     )
@@ -227,14 +221,13 @@ def _verify_pilot_disambiguation_and_confirm(
     assert not backend.read_csv()
     assert engl_project.get_queue() == ()
 
-    confirm_repeat = codex_desktop.confirm_import(
-        export_id=export_rec.export_id,
+    confirm_repeat = codex_desktop.handle_message(
+        f"Импортировал {export_rec.export_id}",
         operation_id="pilot-confirm-2",
         now=_NOW + timedelta(minutes=5),
     )
-    assert confirm_repeat.confirmed_count == 0
-    assert confirm_repeat.remaining_count == 0
-    assert confirm_repeat.response.wrote_state is False
+    assert confirm_repeat.wrote_state is False
+    assert confirm_repeat.queue_size == 0
     assert not backend.read_csv()
 
 
@@ -912,22 +905,16 @@ def test_t10_export_10_then_add_5_disambiguate_confirm_first_10_idempotent() -> 
     assert ambig.needs_clarification is True
     assert ambig.wrote_state is False
     assert ambig.queue_size == _FIFTEEN
-
-    clarify = assistant.confirm_import(now=_NOW + timedelta(minutes=2))
-    assert clarify.response.needs_clarification is True
-    assert clarify.response.wrote_state is False
-    assert len(clarify.disambiguation_options) == _TWO
-    assert any(str(_TEN) in label for _, label in clarify.disambiguation_options)
-    assert any(str(_FIFTEEN) in label for _, label in clarify.disambiguation_options)
+    assert str(_TEN) in ambig.message
+    assert str(_FIFTEEN) in ambig.message
     assert len(assistant.get_queue()) == _FIFTEEN
 
-    conf10 = assistant.confirm_import(
-        export_id=exp10.export_id,
-        operation_id="t10-conf10",
-        now=_NOW + timedelta(minutes=3),
+    conf10 = assistant.handle_message(
+        "Предыдущие 10", operation_id="t10-conf10", now=_NOW + timedelta(minutes=3)
     )
-    assert conf10.confirmed_count == _TEN
-    assert conf10.remaining_count == _FIVE
+    assert conf10.wrote_state is True
+    assert conf10.needs_clarification is False
+    assert conf10.queue_size == _FIVE
     assert len(assistant.get_queue()) == _FIVE
     assert len(parse_cards(backend.read_csv(), strict_quoting=True)) == _FIVE
     exp10_after = next(
@@ -938,14 +925,13 @@ def test_t10_export_10_then_add_5_disambiguate_confirm_first_10_idempotent() -> 
         for item in exp10_after.items
     )
 
-    repeat = assistant.confirm_import(
-        export_id=exp10.export_id,
+    repeat = assistant.handle_message(
+        f"Импортировал {exp10.export_id}",
         operation_id="t10-conf10-repeat",
         now=_NOW + timedelta(minutes=4),
     )
-    assert repeat.confirmed_count == 0
-    assert repeat.remaining_count == _FIVE
-    assert repeat.response.wrote_state is False
+    assert repeat.wrote_state is False
+    assert repeat.queue_size == _FIVE
     assert len(assistant.get_queue()) == _FIVE
 
     # Now only one unambiguous 5-card delivery remains, so "Импортировал" confirms it.
@@ -1096,13 +1082,16 @@ def test_t12_edit_translation_after_export_confirm_old_routes_new_to_review() ->
     assert edited.response.warnings
     assert any(line.startswith("translation_ru:") for line in edited.diff_lines)
 
-    conf_old = assistant.confirm_import(
-        export_id=v1_export.export_id,
-        operation_id="t12-conf-old",
-        now=_NOW + timedelta(minutes=2),
+    ambig_v = assistant.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ambig_v.needs_clarification is True
+    assert ambig_v.wrote_state is False
+    assert ambig_v.queue_size == 1
+
+    conf_old = assistant.handle_message(
+        "Первую", operation_id="t12-conf-old", now=_NOW + timedelta(minutes=2)
     )
-    assert conf_old.confirmed_count == 1
-    assert conf_old.remaining_count == 0
+    assert conf_old.wrote_state is True
+    assert conf_old.queue_size == 0
     assert len(conf_old.routed_to_review) == 1
     routed = conf_old.routed_to_review[0]
     assert routed.card_ref == added.card.card_id
@@ -1220,7 +1209,7 @@ def test_t14_lost_write_response_retry_vs_deliberate_repeat_request() -> None:
 def _run_concurrent_adds(
     backend: InMemoryDriveBackend,
     tasks: tuple[tuple[ReWordAssistant, CardDraftRequest, str, datetime], ...],
-) -> tuple[list[AddCardResponse], list[int]]:
+) -> list[AddCardResponse]:
     base_rev = backend.load_state().revision
     barrier = threading.Barrier(len(tasks))
     seen_revisions: list[int] = []
@@ -1262,8 +1251,7 @@ def _run_concurrent_adds(
     assert len(results) == len(tasks)
     assert all(r.response.wrote_state is True for r in results)
     assert seen_revisions.count(base_rev) == len(tasks)
-    assert seen_revisions.count(base_rev + 1) == 1
-    return results, seen_revisions
+    return results
 
 
 def _verify_t15_same_sense_merge(
@@ -1312,7 +1300,7 @@ def _verify_t15_same_sense_merge(
         ),
         preferred_examples=examples_by_chat["engl-project"],
     )
-    same_results, _ = _run_concurrent_adds(
+    same_results = _run_concurrent_adds(
         backend,
         (
             (chat1, req_chat1, "t15-same-1", _NOW + timedelta(seconds=2)),

@@ -2313,3 +2313,260 @@ def test_f1_cli_bridge_in_memory_and_error_handling(
     rc_no_token = run_cli(["status"], stderr=err_tok)
     assert rc_no_token == 1
     assert err_tok.getvalue()
+
+
+def test_p0_5_dangerous_import_phrases_never_wipe_two_card_queue() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p05-1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p05-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert len(assistant.get_queue()) == _TWO
+
+    # All 5 dangerous phrases + translation/partial/quoted variants keep queue size 2.
+    safe_phrases = (
+        "Я ещё не импортировал",
+        "Я импортировал не всё",
+        "Импортировал не все",
+        "\u041d\u0435 всё импортировал",
+        "\u041d\u0435 все импортировал",
+        "Импортировал не полностью",
+        "Импортировал только часть",
+        "Импортировал частично",
+        "Переведи «Я импортировал файл»",
+        'Переведи "Я импортировал файл"',
+        "Как перевести «Я импортировал файл»?",
+        "Как будет «я импортировал» по-английски?",
+        "Перевод фразы «Я импортировал файл»",
+        "Проверь фразу 'Я импортировал файл'",
+        "Импортировал 1 из 2, не знаю какое",
+        "Импортировал всё, кроме missing",
+    )
+    for phrase in safe_phrases:
+        resp = assistant.handle_message(phrase, now=_NOW + timedelta(minutes=2))
+        assert resp.wrote_state is False, phrase
+        assert len(assistant.get_queue()) == _TWO, phrase
+        assert len(parse_cards(backend.read_csv())) == _TWO, phrase
+
+    # Partial-unknown and unresolved skips specifically request clarification.
+    for clarify_phrase in (
+        "Я импортировал не всё",
+        "\u041d\u0435 всё импортировал",
+        "Импортировал не полностью",
+        "Импортировал только часть",
+        "Импортировал частично",
+        "Импортировал 1 из 2, не знаю какое",
+        "Импортировал всё, кроме missing",
+    ):
+        resp = assistant.handle_message(clarify_phrase, now=_NOW + timedelta(minutes=3))
+        assert resp.wrote_state is False, clarify_phrase
+        assert resp.needs_clarification is True, clarify_phrase
+
+
+def test_p1_1_chat_disambiguation_replies_and_direct_qualifiers() -> None:
+    _, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p11-1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p11-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    # Reply "Предыдущую 1" after disambiguation prompt confirms only the 1st card.
+    ask1 = assistant.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask1.needs_clarification is True
+    assert ask1.wrote_state is False
+
+    pick_prev1 = assistant.handle_message(
+        "Предыдущую 1", operation_id="op-p11-prev1", now=_NOW + timedelta(minutes=3)
+    )
+    assert pick_prev1.wrote_state is True
+    assert pick_prev1.queue_size == 1
+    assert [c.current_version.payload.study_form for c in assistant.get_queue()] == [
+        "to wrap up"
+    ]
+
+    # Direct previous-10 qualifier and Russian number word reply.
+    _, asst2 = _new_assistant(chat_id="chat-p11-2")
+    asst2.add_batch(
+        [
+            _supplied_request(f"tenword{i}", translation_ru=f"десятка {i}")
+            for i in range(_TEN)
+        ],
+        operation_id="op-p11-b10",
+        now=_NOW,
+    )
+    asst2.export_queue(operation_id="op-p11-exp10", now=_NOW)
+    asst2.add_batch(
+        [
+            _supplied_request(f"fiveword{i}", translation_ru=f"пятёрка {i}")
+            for i in range(_FIVE)
+        ],
+        operation_id="op-p11-b5",
+        now=_NOW + timedelta(minutes=1),
+    )
+    direct_prev10 = asst2.handle_message(
+        "Импортировал предыдущие 10",
+        operation_id="op-p11-direct10",
+        now=_NOW + timedelta(minutes=2),
+    )
+    assert direct_prev10.wrote_state is True
+    assert direct_prev10.queue_size == _FIVE
+
+    # Fresh 10-vs-15 disambiguation answered with Russian number word.
+    _, asst3 = _new_assistant(chat_id="chat-p11-3")
+    asst3.add_batch(
+        [
+            _supplied_request(f"groupaword{i}", translation_ru=f"группа \u0410 {i}")
+            for i in range(_TEN)
+        ],
+        operation_id="op-p11-ga",
+        now=_NOW,
+    )
+    asst3.export_queue(operation_id="op-p11-ega", now=_NOW)
+    asst3.add_batch(
+        [
+            _supplied_request(f"groupbword{i}", translation_ru=f"группа Б {i}")
+            for i in range(_FIVE)
+        ],
+        operation_id="op-p11-gb",
+        now=_NOW + timedelta(minutes=1),
+    )
+    ask3 = asst3.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask3.needs_clarification is True
+    pick_word = asst3.handle_message(
+        "пятнадцать",
+        operation_id="op-p11-fifteen-word",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert pick_word.wrote_state is True
+    assert pick_word.queue_size == 0
+
+
+def test_p1_2_retry_old_export_queue_operation_id_returns_original_export() -> None:
+    _, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p12-add1",
+        now=_NOW,
+    )
+    exp1, resp1 = assistant.export_queue(operation_id="op-e1", now=_NOW)
+    assert resp1.wrote_state is True
+    assert len(exp1.items) == 1
+
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p12-add2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exp2, resp2 = assistant.export_queue(
+        operation_id="op-e2", now=_NOW + timedelta(minutes=1)
+    )
+    assert resp2.wrote_state is True
+    assert len(exp2.items) == _TWO
+    assert exp2.export_id != exp1.export_id
+
+    retried, retried_resp = assistant.export_queue(
+        operation_id="op-e1", now=_NOW + timedelta(minutes=2)
+    )
+    assert retried_resp.wrote_state is False
+    assert retried.export_id == exp1.export_id
+    assert len(retried.items) == 1
+
+
+def test_p1_3_dialogue_last_without_noun_routes_to_add_from_dialogue() -> None:
+    _, assistant = _new_assistant()
+    assistant.record_dialogue_turn(
+        DialogueTurn(
+            speaker="assistant",
+            text=("We discussed to follow up on, to wrap up and to double-check."),
+            discussed_expressions=("to follow up on", "to wrap up", "to double-check"),
+        )
+    )
+    resp = assistant.handle_message(
+        "Закинь последние три", operation_id="op-p13-three", now=_NOW
+    )
+    assert resp.wrote_state is True
+    assert resp.queue_size == _THREE
+    assert {c.current_version.payload.study_form for c in assistant.get_queue()} == {
+        "to follow up on",
+        "to wrap up",
+        "to double-check",
+    }
+
+    _, assistant2 = _new_assistant(chat_id="chat-p13-2")
+    assistant2.record_dialogue_turn(
+        DialogueTurn(
+            speaker="assistant",
+            text="Useful phrases: to follow up on, to wrap up, to double-check.",
+            discussed_expressions=("to follow up on", "to wrap up", "to double-check"),
+        )
+    )
+    resp2 = assistant2.handle_message(
+        "Добавь последние два", operation_id="op-p13-two", now=_NOW
+    )
+    assert resp2.wrote_state is True
+    assert resp2.queue_size == _TWO
+
+
+def test_p1_5_same_filename_snapshots_reject_older_after_newer(tmp_path: Path) -> None:
+    backend, assistant = _new_assistant()
+    db_path = tmp_path / "backup.sqlite"
+
+    # Day 1
+    create_synthetic_reword_sqlite(
+        db_path,
+        cards=(_make_reword_card("rw-1", "to follow up on", "вернуться к вопросу"),),
+        backup_created_at=_NOW - timedelta(days=3),
+    )
+    up1 = assistant.upload_snapshot(db_path, snapshot_id="backup", now=_NOW)
+    assert up1.response.wrote_state is True
+    assert up1.ingest_result is not None
+    assert up1.ingest_result.accepted is True
+
+    # Day 3 (newer content, same filename / snapshot_id="backup")
+    create_synthetic_reword_sqlite(
+        db_path,
+        cards=(
+            _make_reword_card("rw-1", "to follow up on", "вернуться к вопросу"),
+            _make_reword_card("rw-2", "to wrap up", "подвести итог"),
+            _make_reword_card("rw-3", "to double-check", "перепроверить"),
+        ),
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    up3 = assistant.upload_snapshot(
+        db_path, snapshot_id="backup", now=_NOW + timedelta(minutes=1)
+    )
+    assert up3.response.wrote_state is True
+    assert up3.ingest_result is not None
+    assert up3.ingest_result.accepted is True
+    active_after_day3 = backend.load_state().settings.active_snapshot_id
+    assert active_after_day3 is not None
+    assert active_after_day3 != "backup"
+
+    # Day 2 (older than Day 3, same snapshot_id="backup") must be rejected.
+    create_synthetic_reword_sqlite(
+        db_path,
+        cards=(
+            _make_reword_card("rw-1", "to follow up on", "вернуться к вопросу"),
+            _make_reword_card("rw-2", "to wrap up", "подвести итог"),
+        ),
+        backup_created_at=_NOW - timedelta(days=2),
+    )
+    up2 = assistant.upload_snapshot(
+        db_path, snapshot_id="backup", now=_NOW + timedelta(minutes=2)
+    )
+    assert up2.response.wrote_state is False
+    assert up2.ingest_result is not None
+    assert up2.ingest_result.accepted is False
+    assert backend.load_state().settings.active_snapshot_id == active_after_day3

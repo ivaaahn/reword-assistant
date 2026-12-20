@@ -771,3 +771,40 @@ def test_f10_reconcile_surfaces_ipa_and_example_differences_as_conflict() -> Non
     assert "ipa" in result.conflicts[0].differences
     assert "example1_en" in result.conflicts[0].differences
     assert result.updated_cards[0].state is CardQueueState.QUEUED
+
+
+def test_p1_5_same_filename_and_id_deduplicate_by_sha256_only() -> None:
+    day1 = _snapshot(
+        "backup", filename="backup.sqlite", captured_at=_T0, sha256="sha-day1"
+    )
+    day2 = _snapshot(
+        "backup", filename="backup.sqlite", captured_at=_T1, sha256="sha-day2"
+    )
+    day3 = _snapshot(
+        "backup", filename="backup.sqlite", captured_at=_T2, sha256="sha-day3"
+    )
+    day4 = _snapshot(
+        "backup",
+        filename="backup.sqlite",
+        captured_at=_T2 + timedelta(days=2),
+        sha256="sha-day4",
+    )
+
+    rejected = ingest_snapshot(day2, current_active=day3, stored_backups=(day1, day3))
+    assert rejected.accepted is False
+    assert rejected.needs_chronology_choice is False
+    assert rejected.active_snapshot == day3
+
+    accepted4 = ingest_snapshot(
+        day4, current_active=day3, stored_backups=(day1, day2, day3)
+    )
+    assert accepted4.accepted is True
+    assert accepted4.rotation_proposal is not None
+    assert accepted4.rotation_proposal.candidate_to_trash == day1
+    assert accepted4.rotation_proposal.kept_backups == (day4, day3, day2)
+
+    kept, trashed = apply_rotation_decision(
+        (day1, day2, day3, day4), accepted4.rotation_proposal, confirmed=True
+    )
+    assert trashed == day1
+    assert kept == (day2, day3, day4)

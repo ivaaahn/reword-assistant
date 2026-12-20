@@ -1,4 +1,5 @@
 import hashlib
+import json
 import shutil
 import zipfile
 from dataclasses import replace
@@ -715,9 +716,302 @@ def test_packaging_upgrade_check_and_json_codec_separation() -> None:
         == "reword_assistant.upgrade_check"
     )
     assert packaging_module.UpgradeCheckResult is UpgradeCheckResult
-    assert (
-        packaging_module.verify_upgrade_preserves_workspace
-        is verify_upgrade_preserves_workspace
+    assert packaging_module.verify_upgrade_preserves_workspace is (
+        verify_upgrade_preserves_workspace
     )
     assert not hasattr(packaging_module, "_JsonParser")
     assert not hasattr(packaging_module, "_parse_json")
+
+
+@pytest.mark.parametrize(
+    ("skill_text", "expected_fragment"),
+    [
+        (
+            (
+                "---\n"
+                "name: reword-assistant\n"
+                "description: ReWord. Ветки: настройка\n"
+                "---\n\n"
+                "# ReWord Assistant\n"
+            ),
+            "unquoted ': '",
+        ),
+        (
+            (
+                "---\n"
+                "name: reword-assistant\n"
+                "description: ReWord trailing:\n"
+                "---\n\n"
+                "# Body\n"
+            ),
+            "trailing ':'",
+        ),
+        ("# Missing frontmatter\n\nBody text.\n", "line 1"),
+        (
+            '---\nname: reword-assistant\ndescription: "Valid"\n\n# Body\n',
+            "unclosed yaml frontmatter",
+        ),
+        ("---\n---\n\n# Body\n", "must not be empty"),
+        (
+            '---\n\tname: reword-assistant\ndescription: "Valid"\n---\n\n# Body\n',
+            "tab indentation",
+        ),
+        (
+            "---\nname: reword-assistant\njust plain text\n---\n\n# Body\n",
+            "missing ':'",
+        ),
+        (
+            (
+                "---\n"
+                "name: reword-assistant\n"
+                'description: "Unclosed double quote\n'
+                "---\n\n"
+                "# Body\n"
+            ),
+            "unclosed quoted",
+        ),
+        (
+            (
+                "---\n"
+                "name: reword-assistant\n"
+                "description: 'Unclosed single quote\n"
+                "---\n\n"
+                "# Body\n"
+            ),
+            "unclosed quoted",
+        ),
+        (
+            (
+                "---\n"
+                "name: reword-assistant\n"
+                "name: reword-assistant\n"
+                'description: "Valid"\n'
+                "---\n\n"
+                "# Body\n"
+            ),
+            "duplicate",
+        ),
+        ('---\nname: other-skill\ndescription: "Valid"\n---\n\n# Body\n', "'name'"),
+        ('---\ndescription: "Valid without name"\n---\n\n# Body\n', "'name'"),
+        (
+            '---\nname: reword-assistant\ndescription: "   "\n---\n\n# Body\n',
+            "'description'",
+        ),
+        ('---\nname: reword-assistant\ndescription: "Valid"\n---\n   \n', "body"),
+        (
+            (
+                "---\n"
+                "name: reword-assistant\n"
+                "description: ReWord # inline comment\n"
+                "---\n\n"
+                "# Body\n"
+            ),
+            "inline comment",
+        ),
+        (
+            "---\nname: reword-assistant\ndescription: [unclosed flow\n---\n\n# Body\n",
+            "flow indicator",
+        ),
+        (
+            "---\nname: reword-assistant\ndescription: {unclosed: map\n---\n\n# Body\n",
+            "flow indicator",
+        ),
+    ],
+)
+def test_verify_package_zip_rejects_invalid_skill_markdown(
+    tmp_path: Path, skill_text: str, expected_fragment: str
+) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+    tampered_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "bad-skill.zip",
+        replace_entries={
+            "plugin/skills/reword-assistant/SKILL.md": skill_text.encode("utf-8")
+        },
+    )
+
+    verification = verify_package_zip(tampered_zip)
+
+    assert verification.valid is False
+    assert any(expected_fragment in err.lower() for err in verification.errors)
+
+
+@pytest.mark.parametrize(
+    "skill_text",
+    [
+        (
+            "---\n"
+            "name: reword-assistant\n"
+            'description: "ReWord — test: double-quoted with \\"escapes\\"\\nok"\n'
+            "---\n\n"
+            "# ReWord Assistant\n\n"
+            "See [`plugin.json`](../../plugin.json) and "
+            "[site](https://example.com) and [section](#top).\n"
+        ),
+        (
+            "---\n"
+            "name: reword-assistant\n"
+            "description: 'It''s single-quoted: valid YAML'\n"
+            "...\n\n"
+            "# ReWord Assistant\n"
+        ),
+        (
+            "---\n"
+            "name: reword-assistant\n"
+            "description: |\n"
+            "  Line one: valid in block scalar\n"
+            "  Line two: also valid\n"
+            "---\n\n"
+            "# ReWord Assistant\n"
+        ),
+        (
+            "---\n"
+            "name: reword-assistant\n"
+            "description: >-\n"
+            "  Folded scalar: valid\n"
+            "  second line\n"
+            "---\n\n"
+            "# ReWord Assistant\n"
+        ),
+    ],
+)
+def test_verify_package_zip_accepts_valid_yaml_frontmatter_variants(
+    tmp_path: Path, skill_text: str
+) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+    valid_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "valid-skill.zip",
+        replace_entries={
+            "plugin/skills/reword-assistant/SKILL.md": skill_text.encode("utf-8")
+        },
+    )
+
+    verification = verify_package_zip(valid_zip)
+
+    assert verification.valid is True
+    assert not verification.errors
+
+
+@pytest.mark.parametrize(
+    ("target_entry", "broken_link", "expected_fragment"),
+    [
+        (
+            "plugin/skills/reword-assistant/SKILL.md",
+            "[missing](../../does-not-exist.md#anchor)",
+            "broken markdown link",
+        ),
+        (
+            "plugin/instructions.md",
+            "[missing](../docs/nonexistent.md)",
+            "broken markdown link",
+        ),
+        (
+            "plugin/instructions.md",
+            "[escape](../../outside-root.md)",
+            "escapes archive root",
+        ),
+    ],
+)
+def test_verify_package_zip_rejects_broken_markdown_links(
+    tmp_path: Path, target_entry: str, broken_link: str, expected_fragment: str
+) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+    with zipfile.ZipFile(clean_zip, "r") as src:
+        original = src.read(target_entry).decode("utf-8")
+    tampered_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "broken-link.zip",
+        replace_entries={target_entry: f"{original}\nSee {broken_link}.\n".encode()},
+    )
+
+    verification = verify_package_zip(tampered_zip)
+
+    assert verification.valid is False
+    assert any(expected_fragment in err.lower() for err in verification.errors)
+
+
+def test_verify_package_zip_rejects_missing_file_referenced_in_manifest(
+    tmp_path: Path,
+) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+    with zipfile.ZipFile(clean_zip, "r") as src:
+        manifest = expect_object(
+            parse_json(src.read("plugin/plugin.json").decode("utf-8"))
+        )
+    files_obj = expect_object(manifest["files"])
+    files_obj["extra_doc"] = "missing-doc.md"
+    tampered_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "missing-manifest-file.zip",
+        replace_entries={
+            "plugin/plugin.json": json.dumps(manifest, ensure_ascii=False).encode(
+                "utf-8"
+            )
+        },
+    )
+
+    verification = verify_package_zip(tampered_zip)
+
+    assert verification.valid is False
+    assert any("plugin/missing-doc.md" in err for err in verification.errors)
+
+
+def test_verify_package_zip_rejects_invalid_sheets_schema_contract_and_columns(
+    tmp_path: Path,
+) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+    with zipfile.ZipFile(clean_zip, "r") as src:
+        raw_schema = src.read("plugin/schema/sheets_schema.json").decode("utf-8")
+
+    bad_count_schema = expect_object(parse_json(raw_schema))
+    csv_contract = expect_object(bad_count_schema["csv_contract"])
+    csv_contract["fields_count"] = 6
+    bad_count_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "bad-fields-count.zip",
+        replace_entries={
+            "plugin/schema/sheets_schema.json": json.dumps(
+                bad_count_schema, ensure_ascii=False
+            ).encode("utf-8")
+        },
+    )
+    res_bad_count = verify_package_zip(bad_count_zip)
+    assert res_bad_count.valid is False
+    assert any("fields_count" in err for err in res_bad_count.errors)
+
+    empty_columns_schema = expect_object(parse_json(raw_schema))
+    sheets_list = expect_array(empty_columns_schema["sheets"])
+    first_sheet = expect_object(sheets_list[0])
+    first_sheet["columns"] = []
+    first_sheet["primary_key"] = ""
+    empty_columns_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "empty-columns.zip",
+        replace_entries={
+            "plugin/schema/sheets_schema.json": json.dumps(
+                empty_columns_schema, ensure_ascii=False
+            ).encode("utf-8")
+        },
+    )
+    res_empty_columns = verify_package_zip(empty_columns_zip)
+    assert res_empty_columns.valid is False
+    assert any("columns" in err for err in res_empty_columns.errors)
+    assert any("primary_key" in err for err in res_empty_columns.errors)
+
+
+def test_real_repo_root_build_and_verify_passes_all_content_checks(
+    tmp_path: Path,
+) -> None:
+    dist_zip = tmp_path / "reword-assistant-real.zip"
+    report = build_plugin_zip(_REPO_ROOT, dist_zip)
+
+    assert report.verification.valid is True
+    assert not report.verification.errors
+    assert "plugin/skills/reword-assistant/SKILL.md" in report.entries
+    assert "plugin/instructions.md" in report.entries
