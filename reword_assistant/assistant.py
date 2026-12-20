@@ -122,27 +122,50 @@ _RU_NUMBER_WORDS: dict[str, int] = {
     "один": 1,
     "одна": 1,
     "одну": 1,
+    "одного": 1,
+    "одной": 1,
     "последнее": 1,
     "два": 2,
     "две": 2,
+    "двух": 2,
     "три": 3,
+    "трёх": 3,
+    "трех": 3,
     "четыре": 4,
+    "четырёх": 4,
+    "четырех": 4,
     "пять": 5,
+    "пяти": 5,
     "шесть": 6,
+    "шести": 6,
     "семь": 7,
+    "семи": 7,
     "восемь": 8,
+    "восьми": 8,
     "девять": 9,
+    "девяти": 9,
     "десять": 10,
+    "десяти": 10,
     "одиннадцать": 11,
+    "одиннадцати": 11,
     "двенадцать": 12,
+    "двенадцати": 12,
     "тринадцать": 13,
+    "тринадцати": 13,
     "четырнадцать": 14,
+    "четырнадцати": 14,
     "пятнадцать": 15,
+    "пятнадцати": 15,
     "шестнадцать": 16,
+    "шестнадцати": 16,
     "семнадцать": 17,
+    "семнадцати": 17,
     "восемнадцать": 18,
+    "восемнадцати": 18,
     "девятнадцать": 19,
+    "девятнадцати": 19,
     "двадцать": 20,
+    "двадцати": 20,
 }
 _DIALOGUE_LAST_RE = re.compile(
     r"^\s*(?:закинь(?:те)?|добавь(?:те)?|добавить)\s+"
@@ -200,18 +223,39 @@ _IMPORT_NEGATION_RE = re.compile(
     r"ничего\s+не\s+импортировал(?:\u0430|и)?\b)",
     re.IGNORECASE,
 )
+_RU_NOM_ACC_NUM_ALT = (
+    r"один|одна|одно|одну|два|две|три|четыре|пять|шесть|семь|восемь|девять|десять|"
+    r"одиннадцать|двенадцать|тринадцать|четырнадцать|пятнадцать|"
+    r"шестнадцать|семнадцать|восемнадцать|девятнадцать|двадцать"
+)
+_RU_GEN_NUM_ALT = (
+    r"одного|одной|двух|тр[её]\u0445|четыр[её]\u0445|пяти|шести|семи|восьми|"
+    r"девяти|десяти|одиннадцати|двенадцати|тринадцати|четырнадцати|пятнадцати|"
+    r"шестнадцати|семнадцати|восемнадцати|девятнадцати|двадцати"
+)
 _IMPORT_PARTIAL_UNKNOWN_RE = re.compile(
     r"(?:импортировал(?:\u0430|и)?(?:\s+(?:пока|ещ[её]))?\s+не\s+вс[её]\b|"
     r"\bн\u0435\s+вс[её](?:\s+(?:пока|ещ[её]))?\s+импортировал(?:\u0430|и)?\b|"
+    r"(?:,\s*|\bн\u043e\s+)н\u0435\s+вс[её]\b|"
     r"импортировал(?:\u0430|и)?(?:\s+(?:пока|ещ[её]))?\s+не\s*полностью\b|"
-    r"импортировал(?:\u0430|и)?\s+(?:только\s+)?часть\b|"
+    r"импортировал(?:\u0430|и)?(?:\s+(?:пока|ещ[её]))?\s+"
+    r"(?:(?:только|лишь|всего)\s+)?часть(?:\s+карточ\w*)?\b|"
     r"импортировал(?:\u0430|и)?\s+частично\b|"
-    r"\b\u0447\u0430\u0441\u0442\u0438\u0447\u043d\u043e\s+импортировал(?:\u0430|и)?\b)",
+    r"\b\u0447\u0430\u0441\u0442\u0438\u0447\u043d\u043e\s+импортировал(?:\u0430|и)?\b|"
+    r"\bн\u0435\s+вс[её]\s+карточ\w*\b|"
+    r"\b\u0447\u0430\u0441\u0442\u044c\s+карточ\w*\b|"
+    r"импортировал(?:\u0430|и)?(?:\s+(?:пока|ещ[её]))?\s+"
+    r"(?:только|лишь|всего)\s+(?:одну|одно|один|одна|пару|\d+)"
+    r"(?:\s+(?:карточ\w*|слов\w*|шт\w*))?\b)",
     re.IGNORECASE,
 )
 _IMPORT_PREFIX_RE = re.compile(r"^\s*импортировал(?:\u0430|и)?\s+", re.IGNORECASE)
 _DISAMBIG_EXPORT_ID_RE = re.compile(
     r"\b(?P<export_id>exp-[a-z0-9-]+|current-queue)\b", re.IGNORECASE
+)
+_EXPORT_INSPECT_GUARD_RE = re.compile(
+    r"(?:\?|\b(?:покажи|содержимое|что\s+в|открой|посмотри|список|статус|проверь)\b)",
+    re.IGNORECASE,
 )
 _DISAMBIG_LATEST_COUNT_RE = re.compile(
     r"^\s*(?:все|вс[её]|последн(?:и\u0435|юю|яя|их)|нов(?:ую|ые|ая))\s+"
@@ -224,10 +268,11 @@ _DISAMBIG_EARLIER_COUNT_RE = re.compile(
     re.IGNORECASE,
 )
 _DISAMBIG_LATEST_ORD_RE = re.compile(
-    r"^\s*(?:последн(?:юю|яя|и\u0435)|нов(?:ую|ая|ые))\s*[.!?]*$", re.IGNORECASE
+    r"^\s*(?:последн(?:юю|яя|и\u0435)|нов(?:ую|ая|ые)|вс[её]|всю)\s*[.!?]*$",
+    re.IGNORECASE,
 )
 _DISAMBIG_EARLIER_ORD_RE = re.compile(
-    r"^\s*(?:предыдущ(?:ую|ая|и\u0435)|перв(?:ую|ая)|стар(?:ую|ая))\s*[.!?]*$",
+    r"^\s*(?:предыдущ(?:ую|ая|и\u0435)|перв(?:ую|ая|ые)|стар(?:ую|ая|ые))\s*[.!?]*$",
     re.IGNORECASE,
 )
 _DISAMBIG_BARE_COUNT_RE = re.compile(
@@ -236,12 +281,15 @@ _DISAMBIG_BARE_COUNT_RE = re.compile(
 )
 _DISAMBIG_VERSION_RE = re.compile(r"^\s*v(?P<ver>\d+)\s*[.!?]*$", re.IGNORECASE)
 _IMPORT_PARTIAL_COUNT_RE = re.compile(
-    r"импортировал(?:\u0430|и)?\s+(?P<imported>\d+)\s+из\s+(?P<total>\d+)",
+    rf"импортировал(?:\u0430|и)?"
+    rf"(?:\s+(?:пока|ещ[её]|только|лишь|всего|примерно|около))*"
+    rf"\s+(?P<imported>\d+|{_RU_NOM_ACC_NUM_ALT})"
+    rf"(?:\s+(?:карточ\w*|слов\w*|штук\w*|фраз\w*|единиц\w*))?"
+    rf"\s+из\s+(?P<total>\d+|{_RU_GEN_NUM_ALT}|{_RU_NOM_ACC_NUM_ALT})\b",
     re.IGNORECASE,
 )
-_CONFIRM_EXCEPT_RE = re.compile(
-    r"импортировал(?:\u0430|и)?(?:\s+вс[её])?\s*,?\s*кроме\s*[:\u2014-]?\s*(?P<rest>.+)",
-    re.IGNORECASE,
+_EXCEPT_CLAUSE_RE = re.compile(
+    r"(?:^|[\s,])кроме\s*[:\u2014-]?\s*(?P<rest>.+?)\s*$", re.IGNORECASE
 )
 _SKIP_SPLIT_RE = re.compile(r"\s*(?:[,;]+|\s+и\s+)\s*")
 _REVIEW_PAGE_SIZE_RE = re.compile(r"\bп\u043e\s+(?P<size>\d+)\b", re.IGNORECASE)
@@ -1326,6 +1374,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         self._last_review_filter: ReviewFilter | None = None
         self._awaiting_import_disambiguation = False
         self._pending_disambiguation_options: tuple[tuple[str, str], ...] = ()
+        self._pending_disambiguation_export_ids: tuple[str, ...] = ()
 
     def record_dialogue_turn(self, turn: DialogueTurn) -> None:
         self._dialogue_turns.append(turn)
@@ -1822,8 +1871,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
 
         unquoted_lower = _QUOTED_SEGMENT_RE.sub(" ", lower)
         if _IMPORT_NEGATION_RE.search(unquoted_lower) is not None:
-            self._awaiting_import_disambiguation = False
-            self._pending_disambiguation_options = ()
+            self._clear_disambiguation_state()
             state = self.backend.load_state()
             return AssistantResponse(
                 message=(
@@ -1833,6 +1881,18 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 wrote_state=False,
                 queue_size=_queue_size(state),
                 csv_link=self.backend.get_verified_csv_link(),
+            )
+
+        inspect_resp = self._try_handle_inspect_export_command(normalized, now=now)
+        if inspect_resp is not None:
+            return inspect_resp
+
+        if "импортировал" in unquoted_lower:
+            return self._handle_import_command(
+                normalized,
+                unquoted_lower=unquoted_lower,
+                now=now,
+                operation_id=operation_id,
             )
 
         disambig_resp = self._try_handle_disambiguation_reply(
@@ -2060,18 +2120,22 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             csv_link=link,
         )
 
-    def _resolve_explicit_export_id_reply(
-        self, text: str, *, now: datetime, operation_id: str | None
-    ) -> AssistantResponse | None:
+    def _clear_disambiguation_state(self) -> None:
+        self._awaiting_import_disambiguation = False
+        self._pending_disambiguation_options = ()
+        self._pending_disambiguation_export_ids = ()
+
+    @staticmethod
+    def _find_raw_export_id(text: str) -> str | None:
         id_match = _DISAMBIG_EXPORT_ID_RE.search(text)
         if id_match is None:
             return None
         start, end = id_match.span("export_id")
-        if start == -1:
-            return None
-        raw_id = text[start:end]
-        state = self.backend.load_state()
-        matched_id = next(
+        return text[start:end] if start != -1 else None
+
+    @staticmethod
+    def _match_export_id_in_state(raw_id: str, state: WorkspaceState) -> str | None:
+        return next(
             (
                 exp.export_id
                 for exp in state.exports
@@ -2081,13 +2145,255 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             if raw_id.lower() == CURRENT_QUEUE_EXPORT_ID
             else None,
         )
-        if matched_id is None:
+
+    def _try_handle_inspect_export_command(
+        self, text: str, *, now: datetime
+    ) -> AssistantResponse | None:
+        if _EXPORT_INSPECT_GUARD_RE.search(text) is None:
             return None
+        raw_id = self._find_raw_export_id(text)
+        if raw_id is None:
+            return None
+        state = self.backend.load_state()
+        matched_id = self._match_export_id_in_state(raw_id, state)
+        q_size = _queue_size(state)
+        link = self.backend.get_verified_csv_link()
+        if matched_id is None:
+            return AssistantResponse(
+                message=f"Выгрузка «{raw_id}» не найдена.",
+                wrote_state=False,
+                queue_size=q_size,
+                csv_link=link,
+            )
+        if matched_id == CURRENT_QUEUE_EXPORT_ID:
+            target = _build_live_queue_export(_queued_cards(state), now)
+        else:
+            target = next(e for e in state.exports if e.export_id == matched_id)
+        if not target.items:
+            return AssistantResponse(
+                message=f"Выгрузка {target.export_id} пуста (0 карточ.).",
+                wrote_state=False,
+                queue_size=q_size,
+                csv_link=link,
+            )
+        items_desc = "; ".join(
+            f"{item.study_form} (v{item.version_number}, "
+            f"{target.status_for_version(item.version_id).value})"
+            for item in target.items
+        )
+        return AssistantResponse(
+            message=(
+                f"Содержимое выгрузки {target.export_id} "
+                f"({len(target.items)} карточ.): {items_desc}."
+            ),
+            wrote_state=False,
+            queue_size=q_size,
+            csv_link=link,
+        )
+
+    def _refresh_stale_disambiguation_response(
+        self,
+        *,
+        state: WorkspaceState,
+        distinct: Sequence[ExportRecord],
+        cards_by_id: dict[str, QueueCard],
+        reason_prefix: str,
+    ) -> AssistantResponse:
+        q_size = _queue_size(state)
+        verified_link = self.backend.get_verified_csv_link()
+        if len(distinct) > 1:
+            options, options_msg = _build_disambiguation_options(distinct, cards_by_id)
+            self._awaiting_import_disambiguation = True
+            self._pending_disambiguation_options = options
+            self._pending_disambiguation_export_ids = tuple(
+                exp.export_id for exp in distinct
+            )
+            return AssistantResponse(
+                message=f"{reason_prefix} {options_msg}".strip(),
+                wrote_state=False,
+                needs_clarification=True,
+                queue_size=q_size,
+                csv_link=verified_link,
+            )
+        self._clear_disambiguation_state()
+        if len(distinct) == 1:
+            only_exp = distinct[0]
+            only_count = len(_export_active_signature(only_exp, cards_by_id))
+            return AssistantResponse(
+                message=(
+                    f"{reason_prefix} Осталась выгрузка {only_exp.export_id} "
+                    f"({only_count} карточ.) — подтвердите её по ID или напишите "
+                    "«Импортировал»."
+                ).strip(),
+                wrote_state=False,
+                needs_clarification=True,
+                queue_size=q_size,
+                csv_link=verified_link,
+            )
+        return AssistantResponse(
+            message="Нет неподтверждённых выгрузок для закрытия.",
+            wrote_state=False,
+            needs_clarification=False,
+            queue_size=q_size,
+            csv_link=verified_link,
+        )
+
+    def _resolve_explicit_export_id_reply(
+        self,
+        text: str,
+        *,
+        now: datetime,
+        operation_id: str | None,
+        skipped_expressions: Sequence[str] = (),
+        error_on_missing: bool = False,
+    ) -> AssistantResponse | None:
+        raw_id = self._find_raw_export_id(text)
+        if raw_id is None:
+            return None
+        state = self.backend.load_state()
+        matched_id = self._match_export_id_in_state(raw_id, state)
+        if matched_id is None:
+            if not error_on_missing:
+                return None
+            q_size = _queue_size(state)
+            return AssistantResponse(
+                message=(
+                    f"Выгрузка «{raw_id}» не найдена. "
+                    f"Очередь ({q_size} карточ.) сохранена без изменений."
+                ),
+                wrote_state=False,
+                needs_clarification=True,
+                queue_size=q_size,
+                csv_link=self.backend.get_verified_csv_link(),
+            )
         return self.confirm_import(
-            export_id=matched_id, operation_id=operation_id, now=now
+            export_id=matched_id,
+            skipped_expressions=skipped_expressions,
+            operation_id=operation_id,
+            now=now,
         ).response
 
-    def _try_handle_disambiguation_reply(
+    @staticmethod
+    def _parse_except_clause(text: str) -> tuple[str, tuple[str, ...], bool]:
+        unquoted_lower = _QUOTED_SEGMENT_RE.sub(" ", text.lower())
+        if "кроме" not in unquoted_lower:
+            return text, (), False
+        match = _EXCEPT_CLAUSE_RE.search(text)
+        if match is None:
+            return text, (), False
+        prefix = text[: match.start()].strip(" ,:—-")
+        skipped = tuple(
+            _clean_extracted_expr(part)
+            for part in _SKIP_SPLIT_RE.split(match["rest"])
+            if _clean_extracted_expr(part)
+        )
+        return prefix, skipped, True
+
+    def _missing_skips_clarification(self) -> AssistantResponse:
+        state = self.backend.load_state()
+        q_size = _queue_size(state)
+        return AssistantResponse(
+            message=(
+                "Укажите, какие именно выражения были пропущены при "
+                f"импорте. Очередь ({q_size} карточ.) сохранена без изменений."
+            ),
+            wrote_state=False,
+            needs_clarification=True,
+            queue_size=q_size,
+            csv_link=self.backend.get_verified_csv_link(),
+        )
+
+    def _match_disambiguation_considering_staleness(
+        self,
+        *,
+        state: WorkspaceState,
+        distinct: Sequence[ExportRecord],
+        cards_by_id: dict[str, QueueCard],
+        choice: tuple[str, int | None],
+    ) -> tuple[ExportRecord | None, AssistantResponse | None]:
+        presented = self._pending_disambiguation_export_ids
+        current_ids = tuple(exp.export_id for exp in distinct)
+        is_stale = (
+            self._awaiting_import_disambiguation
+            and bool(presented)
+            and set(current_ids) != set(presented)
+        )
+        if not is_stale:
+            return _match_disambiguation_export(distinct, cards_by_id, choice), None
+
+        if choice[1] is None:
+            return None, self._refresh_stale_disambiguation_response(
+                state=state,
+                distinct=distinct,
+                cards_by_id=cards_by_id,
+                reason_prefix=(
+                    "После предыдущего вопроса появились новые карточки или "
+                    "выгрузки, поэтому относительный ответ устарел."
+                ),
+            )
+        presented_set = set(presented)
+        presented_distinct = [exp for exp in distinct if exp.export_id in presented_set]
+        matched = _match_disambiguation_export(presented_distinct, cards_by_id, choice)
+        if matched is None:
+            return None, self._refresh_stale_disambiguation_response(
+                state=state,
+                distinct=distinct,
+                cards_by_id=cards_by_id,
+                reason_prefix="После предыдущего вопроса состав очереди изменился.",
+            )
+        return matched, None
+
+    def _prepare_disambiguation_target(
+        self, text: str, skipped_expressions: Sequence[str]
+    ) -> tuple[str, tuple[str, ...], AssistantResponse | None]:
+        if skipped_expressions:
+            return text, tuple(skipped_expressions), None
+        prefix, parsed_skips, has_except = self._parse_except_clause(text)
+        if not has_except:
+            return text, (), None
+        if not parsed_skips:
+            return text, (), self._missing_skips_clarification()
+        return prefix, parsed_skips, None
+
+    def _confirm_disambiguation_choice(  # ruff: ignore[too-many-parameters]
+        self,
+        target_text: str,
+        *,
+        allow_contextual: bool,
+        require_multi_when_implicit: bool,
+        effective_skips: Sequence[str],
+        now: datetime,
+        operation_id: str | None,
+    ) -> AssistantResponse | None:
+        choice = _parse_disambiguation_choice(
+            target_text, allow_contextual=allow_contextual
+        )
+        if choice is None:
+            return None
+        state = self.backend.load_state()
+        distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
+        if not allow_contextual and require_multi_when_implicit and len(distinct) <= 1:
+            return None
+
+        matched, stale_resp = self._match_disambiguation_considering_staleness(
+            state=state, distinct=distinct, cards_by_id=cards_by_id, choice=choice
+        )
+        if stale_resp is not None:
+            return stale_resp
+        if matched is not None:
+            return self.confirm_import(
+                export_id=matched.export_id,
+                skipped_expressions=effective_skips,
+                operation_id=operation_id,
+                now=now,
+            ).response
+        if not self._awaiting_import_disambiguation and not allow_contextual:
+            return None
+        return self._refresh_stale_disambiguation_response(
+            state=state, distinct=distinct, cards_by_id=cards_by_id, reason_prefix=""
+        )
+
+    def _try_handle_disambiguation_reply(  # ruff: ignore[too-many-parameters]
         self,
         text: str,
         *,
@@ -2095,44 +2401,35 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime,
         operation_id: str | None,
         require_multi_when_implicit: bool = True,
+        skipped_expressions: Sequence[str] = (),
+        error_on_missing_id: bool = False,
     ) -> AssistantResponse | None:
+        if _EXPORT_INSPECT_GUARD_RE.search(text) is not None:
+            return None
+
+        target_text, effective_skips, err_resp = self._prepare_disambiguation_target(
+            text, skipped_expressions
+        )
+        if err_resp is not None:
+            return err_resp
+
         id_resp = self._resolve_explicit_export_id_reply(
-            text, now=now, operation_id=operation_id
+            target_text,
+            now=now,
+            operation_id=operation_id,
+            skipped_expressions=effective_skips,
+            error_on_missing=error_on_missing_id,
         )
         if id_resp is not None:
             return id_resp
 
-        choice = _parse_disambiguation_choice(text, allow_contextual=allow_contextual)
-        if choice is None:
-            return None
-
-        state = self.backend.load_state()
-        distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
-        if not allow_contextual and require_multi_when_implicit and len(distinct) <= 1:
-            return None
-
-        matched = _match_disambiguation_export(distinct, cards_by_id, choice)
-        if matched is not None:
-            return self.confirm_import(
-                export_id=matched.export_id, operation_id=operation_id, now=now
-            ).response
-
-        if not self._awaiting_import_disambiguation and not allow_contextual:
-            return None
-
-        q_size = _queue_size(state)
-        verified_link = self.backend.get_verified_csv_link()
-        msg = (
-            _build_disambiguation_options(distinct, cards_by_id)[1]
-            if distinct
-            else "Нет неподтверждённых выгрузок для закрытия."
-        )
-        return AssistantResponse(
-            message=msg,
-            wrote_state=False,
-            needs_clarification=bool(distinct),
-            queue_size=q_size,
-            csv_link=verified_link,
+        return self._confirm_disambiguation_choice(
+            target_text,
+            allow_contextual=allow_contextual,
+            require_multi_when_implicit=require_multi_when_implicit,
+            effective_skips=effective_skips,
+            now=now,
+            operation_id=operation_id,
         )
 
     def _handle_partial_import_command(
@@ -2140,11 +2437,17 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> AssistantResponse | None:
         partial_match = _IMPORT_PARTIAL_COUNT_RE.search(unquoted_lower)
         if partial_match is not None:
-            imported_count = int(partial_match["imported"])
-            total_count = int(partial_match["total"])
-            if total_count > imported_count or re.search(
-                r"не\s+(?:знаю|помню)", unquoted_lower
+            imported_count = _parse_ru_count(partial_match["imported"])
+            total_count = _parse_ru_count(partial_match["total"])
+            if (
+                imported_count is not None
+                and total_count is not None
+                and (
+                    total_count > imported_count
+                    or re.search(r"не\s+(?:знаю|помню)", unquoted_lower)
+                )
             ):
+                self._clear_disambiguation_state()
                 unknown_skip = max(1, total_count - imported_count)
                 return self.confirm_import(
                     unknown_skip_count=unknown_skip, operation_id=operation_id, now=now
@@ -2153,8 +2456,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         if _IMPORT_PARTIAL_UNKNOWN_RE.search(unquoted_lower) is not None:
             state = self.backend.load_state()
             q_size = _queue_size(state)
-            self._awaiting_import_disambiguation = False
-            self._pending_disambiguation_options = ()
+            self._clear_disambiguation_state()
             return AssistantResponse(
                 message=(
                     f"Вся очередь ({q_size} карточ.) сохранена без изменений: "
@@ -2168,6 +2470,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             )
 
         if re.search(r"не\s+(?:знаю|помню)", unquoted_lower) is not None:
+            self._clear_disambiguation_state()
             return self.confirm_import(
                 unknown_skip_count=1, operation_id=operation_id, now=now
             ).response
@@ -2181,27 +2484,23 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime,
         operation_id: str | None,
     ) -> AssistantResponse:
-        except_match = _CONFIRM_EXCEPT_RE.search(normalized)
-        if except_match is not None:
-            raw_rest = except_match["rest"]
-            skipped = tuple(
-                _clean_extracted_expr(part)
-                for part in _SKIP_SPLIT_RE.split(raw_rest)
-                if _clean_extracted_expr(part)
-            )
+        prefix, skipped, has_except = self._parse_except_clause(normalized)
+        if has_except:
             if not skipped:
-                state = self.backend.load_state()
-                q_size = _queue_size(state)
-                return AssistantResponse(
-                    message=(
-                        "Укажите, какие именно выражения были пропущены при импорте. "
-                        f"Очередь ({q_size} карточ.) сохранена без изменений."
-                    ),
-                    wrote_state=False,
-                    needs_clarification=True,
-                    queue_size=q_size,
-                    csv_link=self.backend.get_verified_csv_link(),
+                return self._missing_skips_clarification()
+            after_prefix = _IMPORT_PREFIX_RE.sub("", prefix).strip()
+            if after_prefix and after_prefix.lower() != prefix.strip().lower():
+                disambig_resp = self._try_handle_disambiguation_reply(
+                    after_prefix,
+                    allow_contextual=True,
+                    now=now,
+                    operation_id=operation_id,
+                    require_multi_when_implicit=False,
+                    skipped_expressions=skipped,
+                    error_on_missing_id=True,
                 )
+                if disambig_resp is not None:
+                    return disambig_resp
             return self.confirm_import(
                 skipped_expressions=skipped, operation_id=operation_id, now=now
             ).response
@@ -2220,6 +2519,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 now=now,
                 operation_id=operation_id,
                 require_multi_when_implicit=False,
+                error_on_missing_id=True,
             )
             if disambig_resp is not None:
                 return disambig_resp
@@ -3667,9 +3967,11 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         if result.response.needs_clarification and result.disambiguation_options:
             self._awaiting_import_disambiguation = True
             self._pending_disambiguation_options = result.disambiguation_options
+            self._pending_disambiguation_export_ids = tuple(
+                opt[0] for opt in result.disambiguation_options
+            )
         elif result.response.wrote_state or not result.response.needs_clarification:
-            self._awaiting_import_disambiguation = False
-            self._pending_disambiguation_options = ()
+            self._clear_disambiguation_state()
         return result
 
     @staticmethod

@@ -966,7 +966,9 @@ def test_t10_equal_size_exports_show_differing_versions() -> None:
         operation_id="op-eq-batch",
         now=_NOW,
     )
-    follow_id = batch.outcomes[0].card_id
+    follow_id = next(
+        o.card_id for o in batch.outcomes if o.raw_expression == "to follow up on"
+    )
     assert follow_id is not None
 
     exp1, _ = assistant.export_queue(operation_id="op-eq-exp1", now=_NOW)
@@ -1093,7 +1095,8 @@ def test_t13_undo_and_remove_before_and_after_import() -> None:
 
     undo_edit = assistant.undo_last_action(operation_id="op-undo-edit", now=_NOW)
     assert undo_edit.wrote_state is True
-    assert assistant.get_queue()[0].current_version.version_number == 1
+    r1_queued = next(c for c in assistant.get_queue() if c.card_id == r1.card.card_id)
+    assert r1_queued.current_version.version_number == 1
 
     undo_add = assistant.undo_last_action(operation_id="op-undo-add", now=_NOW)
     assert undo_add.wrote_state is True
@@ -1250,9 +1253,15 @@ def test_t22_deep_review_pagination_and_decisions_persist(tmp_path: Path) -> Non
 
     page = assistant.get_review_page(offset=0, page_size=_FIVE)
     assert page.total_matching >= 1
-    first_finding = page.items[0]
-    second_finding = (
-        page.items[1] if len(page.items) > 1 else findings[min(1, len(findings) - 1)]
+    first_finding = next(
+        (f for f in page.items if f.card_ref == "rw-oxford-1"), page.items[0]
+    )
+    second_finding = next(
+        (f for f in page.items if f.finding_id != first_finding.finding_id),
+        next(
+            (f for f in findings if f.finding_id != first_finding.finding_id),
+            first_finding,
+        ),
     )
 
     approved = assistant.decide_review(
@@ -1328,8 +1337,11 @@ def test_t21_t24_activity_recommendations_ignore_and_speech(tmp_path: Path) -> N
 
     recs = assistant.get_recommendations(oxford_categories=("Oxford B1",), now=_NOW)
     assert all(item.study_form != "perspicacious" for item in recs.low_priority_cards)
-    assert recs.oxford_coverage[0].studied_count == 1
-    assert recs.oxford_coverage[0].total_count == _TWO
+    oxford_b1 = next(
+        cov for cov in recs.oxford_coverage if cov.category_name == "Oxford B1"
+    )
+    assert oxford_b1.studied_count == 1
+    assert oxford_b1.total_count == _TWO
     assert len(recs.active_speech_items) == 1
     assert Priority.P1 is recs.active_speech_items[0].study_priority
     assert CefrLevel.B1 is recs.active_speech_items[0].cefr
@@ -1448,17 +1460,20 @@ def test_fix2_f8_every_add_delivering_csv_records_export_and_disambiguates() -> 
     assert nl_clarify.wrote_state is False
     assert len(assistant.get_queue()) == _TWO
 
+    exp_one = next(exp for exp in unconfirmed if len(exp.items) == 1)
+    exp_two = next(exp for exp in unconfirmed if len(exp.items) == _TWO)
+
     clarify = assistant.confirm_import(now=_NOW + timedelta(minutes=3))
     assert clarify.response.needs_clarification is True
     assert clarify.response.wrote_state is False
     assert len(clarify.disambiguation_options) == _TWO
     assert {opt[0] for opt in clarify.disambiguation_options} == {
-        unconfirmed[0].export_id,
-        unconfirmed[1].export_id,
+        exp_one.export_id,
+        exp_two.export_id,
     }
 
     conf_all = assistant.confirm_import(
-        export_id=unconfirmed[1].export_id,
+        export_id=exp_two.export_id,
         operation_id="op-f8-conf-all",
         now=_NOW + timedelta(minutes=4),
     )
@@ -2228,8 +2243,12 @@ def test_f13_batch_preserves_repeated_user_interest_and_counts() -> None:
     )
     assert batch.added_count == 1
     assert batch.already_exists_count == 1
-    assert batch.outcomes[0].outcome is BatchOutcomeKind.ALREADY_EXISTS
-    assert batch.outcomes[1].outcome is BatchOutcomeKind.ADDED
+    follow_outcome = next(
+        o for o in batch.outcomes if o.raw_expression == "to follow up on"
+    )
+    wrap_outcome = next(o for o in batch.outcomes if o.raw_expression == "to wrap up")
+    assert follow_outcome.outcome is BatchOutcomeKind.ALREADY_EXISTS
+    assert wrap_outcome.outcome is BatchOutcomeKind.ADDED
 
     updated_card = next(
         c for c in assistant.get_queue() if c.card_id == first.card.card_id
@@ -2570,3 +2589,258 @@ def test_p1_5_same_filename_snapshots_reject_older_after_newer(tmp_path: Path) -
     assert up2.ingest_result is not None
     assert up2.ingest_result.accepted is False
     assert backend.load_state().settings.active_snapshot_id == active_after_day3
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for Re-Review #3 (P0-4, P0-5, P0-6)
+# ---------------------------------------------------------------------------
+
+
+def test_p0_4_russian_word_partial_imports_never_close_queue() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p04-1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p04-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert len(assistant.get_queue()) == _TWO
+
+    partial_phrases = (
+        "Импортировал только одну из двух",
+        "Импортировал лишь одну из двух",
+        "Импортировал примерно 1 карточку из двух",
+        "Импортировал только одну",
+        "Импортировал лишь одну",
+        "Импортировал только пару",
+        "Импортировал не все карточки",
+        "Импортировал часть карточек",
+    )
+    for idx, phrase in enumerate(partial_phrases):
+        resp = assistant.handle_message(
+            phrase, operation_id=f"op-p04-part-{idx}", now=_NOW + timedelta(minutes=2)
+        )
+        assert resp.wrote_state is False, phrase
+        assert resp.needs_clarification is True, phrase
+        assert resp.queue_size == _TWO, phrase
+        assert {
+            c.current_version.payload.study_form for c in assistant.get_queue()
+        } == {"to follow up on", "to wrap up"}, phrase
+        assert len(parse_cards(backend.read_csv())) == _TWO, phrase
+
+
+def test_p0_5_inspect_export_readonly() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p05a-1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p05a-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exports = backend.load_state().exports
+    exp1 = next(e for e in exports if len(e.items) == 1)
+    exp2 = next(e for e in exports if len(e.items) == _TWO)
+
+    inspect_phrases = (
+        f"Покажи содержимое {exp1.export_id}",
+        f"Что в {exp2.export_id}?",
+        f"Открой список {exp2.export_id}",
+        f"Статус {exp1.export_id}",
+        f"Проверь {exp2.export_id}",
+        f"Импортировал {exp1.export_id}?",
+    )
+    for phrase in inspect_phrases:
+        resp = assistant.handle_message(phrase, now=_NOW + timedelta(minutes=2))
+        assert resp.wrote_state is False, phrase
+        assert len(assistant.get_queue()) == _TWO, phrase
+
+    inspect_exp2 = assistant.handle_message(
+        f"Покажи содержимое {exp2.export_id}", now=_NOW + timedelta(minutes=2)
+    )
+    assert "to follow up on" in inspect_exp2.message
+    assert "to wrap up" in inspect_exp2.message
+
+    # Inspection works safely mid-disambiguation without closing any cards.
+    ask = assistant.handle_message("Импортировал", now=_NOW + timedelta(minutes=3))
+    assert ask.needs_clarification is True
+    mid_inspect = assistant.handle_message(
+        f"Покажи содержимое {exp1.export_id}", now=_NOW + timedelta(minutes=3)
+    )
+    assert mid_inspect.wrote_state is False
+    assert "to follow up on" in mid_inspect.message
+    assert len(assistant.get_queue()) == _TWO
+
+
+def test_p0_5_preserve_skips_with_explicit_export_id() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p05b-1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p05b-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exp2 = next(e for e in backend.load_state().exports if len(e.items) == _TWO)
+
+    bad_skip = assistant.handle_message(
+        f"Импортировал {exp2.export_id}, кроме missing",
+        operation_id="op-p05b-bad",
+        now=_NOW + timedelta(minutes=4),
+    )
+    assert bad_skip.wrote_state is False
+    assert bad_skip.needs_clarification is True
+    assert len(assistant.get_queue()) == _TWO
+
+    ok_skip = assistant.handle_message(
+        f"Импортировал {exp2.export_id}, кроме to wrap up",
+        operation_id="op-p05b-ok",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert ok_skip.wrote_state is True
+    assert ok_skip.queue_size == 1
+    assert [c.current_version.payload.study_form for c in assistant.get_queue()] == [
+        "to wrap up"
+    ]
+    assert [c.study_form for c in parse_cards(backend.read_csv())] == ["to wrap up"]
+
+    # Also verify "Импортировал всё из exp-..., кроме ..." on a fresh pair.
+    backend2, asst2 = _new_assistant(chat_id="chat-p05b-2")
+    asst2.add_batch(
+        [
+            CardDraftRequest(raw_expression="to follow up on"),
+            CardDraftRequest(raw_expression="to double-check"),
+        ],
+        operation_id="op-p05b2-batch",
+        now=_NOW,
+    )
+    exp_both = next(e for e in backend2.load_state().exports if len(e.items) == _TWO)
+    res_from = asst2.handle_message(
+        f"Импортировал всё из {exp_both.export_id}, кроме to double-check",
+        operation_id="op-p05b2-conf",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert res_from.wrote_state is True
+    assert res_from.queue_size == 1
+    assert [c.current_version.payload.study_form for c in asst2.get_queue()] == [
+        "to double-check"
+    ]
+
+
+def test_p0_6_stale_disambiguation_never_confirms_third_card_from_other_chat() -> None:
+    backend = InMemoryDriveBackend()
+    chat1 = ReWordAssistant(backend, chat_id="iphone-chat-1", owner=_OWNER)
+    chat2 = ReWordAssistant(backend, chat_id="iphone-chat-2", owner=_OWNER)
+    chat1.setup(now=_NOW)
+
+    # 1. Chat 1 adds card 1 and card 2, then asks "Импортировал" -> 1 vs 2.
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p06-c1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p06-c2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    ask = chat1.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask.wrote_state is False
+    assert ask.needs_clarification is True
+    assert ask.queue_size == _TWO
+
+    # 2. Chat 2 adds card 3 while Chat 1 is about to reply!
+    chat2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-p06-c3",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert len(chat1.get_queue()) == _THREE
+
+    # 3. Chat 1 replies relative "Последнюю" -> MUST NOT confirm all 3!
+    stale_resp = chat1.handle_message(
+        "Последнюю", operation_id="op-p06-rel-last", now=_NOW + timedelta(minutes=4)
+    )
+    assert stale_resp.wrote_state is False
+    assert stale_resp.needs_clarification is True
+    assert len(chat1.get_queue()) == _THREE
+    assert {c.current_version.payload.study_form for c in chat1.get_queue()} == {
+        "to follow up on",
+        "to wrap up",
+        "to double-check",
+    }
+
+    # 4. Replying explicit "all 2" confirms ONLY the 2 cards, leaving Card 3 queued.
+    confirm_two = chat1.handle_message(
+        "\u0412\u0441\u0435 2",
+        operation_id="op-p06-all2",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert confirm_two.wrote_state is True
+    assert confirm_two.queue_size == 1
+    assert [c.current_version.payload.study_form for c in chat1.get_queue()] == [
+        "to double-check"
+    ]
+    assert [c.study_form for c in parse_cards(backend.read_csv())] == [
+        "to double-check"
+    ]
+
+
+@pytest.mark.parametrize(
+    "relative_reply", ["Последнюю", "новую", "все", "первую", "старую"]
+)
+def test_p0_6_all_relative_replies_invalidate_when_new_card_arrives(
+    relative_reply: str,
+) -> None:
+    backend = InMemoryDriveBackend()
+    chat1 = ReWordAssistant(backend, chat_id="chat-1", owner=_OWNER)
+    chat2 = ReWordAssistant(backend, chat_id="chat-2", owner=_OWNER)
+    chat1.setup(now=_NOW)
+
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p06m-1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p06m-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    ask = chat1.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask.needs_clarification is True
+
+    chat2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-p06m-3",
+        now=_NOW + timedelta(minutes=3),
+    )
+    resp = chat1.handle_message(
+        relative_reply, operation_id="op-p06m-rel", now=_NOW + timedelta(minutes=4)
+    )
+    assert resp.wrote_state is False
+    assert resp.needs_clarification is True
+    assert resp.queue_size == _THREE
+    assert len(chat1.get_queue()) == _THREE
+
+    # Direct explicit count "all 2" confirms only the 2-card export.
+    resp_two = chat1.handle_message(
+        "\u0412\u0441\u0435 2",
+        operation_id="op-p06m-two",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert resp_two.wrote_state is True
+    assert resp_two.queue_size == 1
+    assert [c.current_version.payload.study_form for c in chat1.get_queue()] == [
+        "to double-check"
+    ]

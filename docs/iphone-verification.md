@@ -8,21 +8,24 @@
 
 ### (a) Автоматические локальные проверки на синтетических данных — ВЫПОЛНЕНЫ
 
-- Локальные проверки через `make check` включают форматирование и правила Ruff, mypy, ty и pytest.
-- Валидация JSON-манифеста [plugin.json](../plugin/plugin.json) и схемы таблиц [sheets_schema.json](../plugin/schema/sheets_schema.json) через `python3 -m json.tool`.
-- Проверка синтетического примера [synthetic-pilot.csv](../plugin/examples/synthetic-pilot.csv) модулем `csv` Python (UTF-8, без заголовка, `;`, `QUOTE_ALL`, 7 полей, американская IPA в `[...]`, круговая сериализация).
+- Полный прогон `make check`: форматирование (`ruff format --check .`), линтер (`ruff check .`), строгая проверка типов (`mypy .` и `ty check .`) и весь набор тестов `pytest`.
+- Реализация реального шлюза `GoogleDriveSheetsBackend` ([google_drive.py](../reword_assistant/google_drive.py)) и CLI-моста ([cli.py](../reword_assistant/cli.py)) проверена в [test_google_drive_backend.py](../tests/test_google_drive_backend.py) с HTTP-моками API Google Drive и Sheets (настройка, оптимистическая блокировка, сбои записи CSV, контроль владельца и перемещений, ротация бэкапов и многопоточные параллельные записи).
+- Многопоточные гонки и сквозные приёмочные сценарии `T01`–`T25` на синтетических данных (включая барьерную конкурентность, частичный импорт, чтение выгрузок и защиту устаревшего уточнения) проверены в [test_acceptance_t01_t25.py](../tests/test_acceptance_t01_t25.py) и [test_assistant_commands.py](../tests/test_assistant_commands.py).
+- Строгая проверка YAML-метаданных `SKILL.md`, детерминированной сборки ZIP, относительных ссылок, запрета личных данных и сохранения состояния при обновлении (`reword_assistant/packaging.py` — [packaging.py](../reword_assistant/packaging.py)) выполнена в [test_packaging.py](../tests/test_packaging.py).
+- Валидация JSON-манифеста [plugin.json](../plugin/plugin.json), схемы таблиц [sheets_schema.json](../plugin/schema/sheets_schema.json) и синтетического CSV [synthetic-pilot.csv](../plugin/examples/synthetic-pilot.csv) (UTF-8, без заголовка, `;`, `QUOTE_ALL`, 7 полей, американская IPA в `[...]`, круговая сериализация).
 - Исторический базовый эксперимент ручного импорта двух синтетических CSV ([ReWord-Pilot.csv](../tests/fixtures/ReWord-Pilot.csv) и [ReWord-Merge-Test.csv](../tests/fixtures/ReWord-Merge-Test.csv)) в одну тестовую категорию на iPhone (подтверждён формат 7 полей; внутренние флаги и сохранение прогресса при этом не проверялись).
 
-### (b) Ручные проверки на iPhone и в живых клиентах — НЕ ВЫПОЛНЕНЫ
+### (b) Ручные проверки на iPhone, живом OAuth и при выключенном Mac — НЕ ВЫПОЛНЕНЫ
 
-Следующие шаги **ещё не выполнялись** и должны быть проведены пользователем на iPhone (при полностью выключенном Mac для мобильных сценариев):
+Следующие шаги **ещё не выполнялись** и должны быть проведены пользователем на iPhone и с реальной учётной записью Google Drive (при полностью выключенном Mac для мобильных сценариев):
 
+- [ ] Проверка живой OAuth-авторизации и реального обмена с Google Drive / Google Sheets через `GoogleDriveSheetsBackend` и [cli.py](../reword_assistant/cli.py) (с временным токеном доступа в тестовой папке `ReWord` без реальных данных).
 - [ ] Сквозной мобильный прогон плагина на iPhone при выключенном Mac (Задача 01).
 - [ ] Проверка работы одной очереди из обычных чатов ChatGPT, проекта Engl и Codex Desktop (Задача 01).
 - [ ] Проверка запасного порядка подключения (`personal-plugin-google-drive` → `engl-project-google-drive` → `chatgpt-sites`) при сбое основного варианта (Задача 01).
 - [ ] Проверка реального одновременного добавления из двух параллельных чатов (Задача 05).
 - [ ] Контролируемая сверка SQLite-снимков до и после заданных действий в тестовой категории ReWord для проверки семантики флагов (Задача 18).
-- [ ] Установка ZIP-пакета, обновление и повторное подключение плагина на iPhone с проверкой сохранности ID, очереди, истории, решений и постоянной ссылки (Задача 21).
+- [ ] Установка ZIP-пакета, собранного через [packaging.py](../reword_assistant/packaging.py), обновление и повторное подключение плагина на iPhone с проверкой сохранности ID, очереди, истории, решений и постоянной ссылки (Задача 21).
 
 > **Ограничение:** успех проверок только на компьютере (веб или Codex Desktop) не закрывает приёмку на iPhone.
 
@@ -116,7 +119,7 @@
 
 ## Протокол 4 — Сборка ZIP, обновление и повторное подключение на iPhone (Задача 21, T25)
 
-1. Собрать установочный ZIP из чистой рабочей копии репозитория (включая `plugin/plugin.json`, `plugin/instructions.md`, `plugin/schema/sheets_schema.json`, `plugin/skills/reword-assistant/SKILL.md`, `plugin/examples/synthetic-pilot.csv`).
+1. Собрать установочный ZIP из чистой рабочей копии репозитория через [packaging.py](../reword_assistant/packaging.py) (`uv run --locked python -m reword_assistant.packaging ...`, включая `plugin/plugin.json`, `plugin/instructions.md`, `plugin/schema/sheets_schema.json`, `plugin/skills/reword-assistant/SKILL.md`, `plugin/examples/synthetic-pilot.csv`) и убедиться в успешной строгой проверке YAML-метаданных и детерминированного архива.
 2. Перед установкой проверить содержимое ZIP: убедиться в полном отсутствии личной лексики, реальных SQLite-снимков, файлов с личного Диска, переписок и секретов.
 3. Подготовить синтетическую рабочую область в состоянии с непустой очередью (минимум 2 карточки, одна с редакцией `> 1`), историей выгрузок/подтверждений, решениями в `Review` (`approved` и `rejected`) и записью в `Ignored`.
 4. На iPhone установить обновлённый ZIP поверх предыдущей версии (или повторно подключить плагин) и выполнить `Настрой ReWord` и `Покажи статус`.

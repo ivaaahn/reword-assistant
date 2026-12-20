@@ -985,7 +985,7 @@ def test_t11_partial_import_17_of_20_named_skips_vs_unknown_skip_count() -> None
         sum(1 for c in state_after_partial.cards if c.state is CardQueueState.QUEUED)
         == _THREE
     )
-    exp20 = state_after_partial.exports[-1]
+    exp20 = next(e for e in state_after_partial.exports if len(e.items) == _TWENTY)
     assert (
         sum(
             1
@@ -1103,8 +1103,9 @@ def test_t12_edit_translation_after_export_confirm_old_routes_new_to_review() ->
     v1_exp_after = next(
         e for e in backend.load_state().exports if e.export_id == v1_export.export_id
     )
+    v1_version = next(v for v in added.card.versions if v.version_number == 1)
     assert (
-        v1_exp_after.status_for_version(added.card.versions[0].version_id)
+        v1_exp_after.status_for_version(v1_version.version_id)
         is ExportItemStatus.CONFIRMED
     )
 
@@ -1791,8 +1792,11 @@ def test_t21_multi_category_single_count_goal_without_events_and_unverified_flag
 
     recs = assistant.get_recommendations(oxford_categories=("Oxford B1",), now=_NOW)
     assert len(recs.oxford_coverage) == 1
-    assert recs.oxford_coverage[0].studied_count == 1
-    assert recs.oxford_coverage[0].total_count == 1
+    oxford_b1 = next(
+        cov for cov in recs.oxford_coverage if cov.category_name == "Oxford B1"
+    )
+    assert oxford_b1.studied_count == 1
+    assert oxford_b1.total_count == 1
 
 
 def _t22_extra_bad_cards() -> tuple[ReWordCard, ...]:
@@ -2122,8 +2126,9 @@ def test_t25_reproducible_plugin_zip_privacy_check_and_upgrade_preservation(
         now=_NOW,
     )
     findings = assistant.run_review(now=_NOW)
+    t25_finding = next(f for f in findings if f.card_ref == "rw-t25")
     assistant.decide_review(
-        findings[0].finding_id,
+        t25_finding.finding_id,
         decision=ReviewDecisionStatus.APPROVED,
         operation_id="t25-dec",
         now=_NOW,
@@ -2155,3 +2160,63 @@ def test_t25_reproducible_plugin_zip_privacy_check_and_upgrade_preservation(
     second_chat = ReWordAssistant(backend, chat_id="iphone-chat-2", owner=_OWNER)
     assert len(second_chat.get_queue()) == 1
     assert second_chat.status(now=_NOW)[1].csv_link == pre_link
+
+
+def test_t10_t11_nl_import_safety_inspection_partial_words_and_cross_chat() -> None:
+    backend = InMemoryDriveBackend()
+    chat1 = ReWordAssistant(backend, chat_id="iphone-chat-1", owner=_OWNER)
+    chat2 = ReWordAssistant(backend, chat_id="iphone-chat-2", owner=_OWNER)
+    chat1.setup(now=_NOW)
+
+    chat1.handle_message(
+        "Добавь в ReWord: to follow up on", operation_id="t-nl-1", now=_NOW
+    )
+    chat1.handle_message(
+        "Добавь в ReWord: to wrap up",
+        operation_id="t-nl-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exp2 = next(e for e in backend.load_state().exports if len(e.items) == _TWO)
+
+    # Read-only inspection leaves both cards queued.
+    insp = chat1.handle_message(
+        f"Покажи содержимое {exp2.export_id}", now=_NOW + timedelta(minutes=2)
+    )
+    assert insp.wrote_state is False
+    assert "to follow up on" in insp.message
+    assert "to wrap up" in insp.message
+    assert len(chat1.get_queue()) == _TWO
+
+    # Russian-word partial count keeps both cards queued.
+    partial_word = chat1.handle_message(
+        "Импортировал только одну из двух", now=_NOW + timedelta(minutes=3)
+    )
+    assert partial_word.wrote_state is False
+    assert partial_word.needs_clarification is True
+    assert len(chat1.get_queue()) == _TWO
+
+    # Disambiguation followed by cross-chat 3rd card -> "Последнюю" cannot close 3rd.
+    ask = chat1.handle_message("Импортировал", now=_NOW + timedelta(minutes=4))
+    assert ask.needs_clarification is True
+    chat2.handle_message(
+        "Добавь в ReWord: to double-check",
+        operation_id="t-nl-3",
+        now=_NOW + timedelta(minutes=5),
+    )
+    stale = chat1.handle_message("Последнюю", now=_NOW + timedelta(minutes=6))
+    assert stale.wrote_state is False
+    assert stale.needs_clarification is True
+    assert len(chat1.get_queue()) == _THREE
+
+    # Explicit export_id + "кроме" confirms only the non-skipped card in exp2.
+    conf_except = chat1.handle_message(
+        f"Импортировал {exp2.export_id}, кроме to wrap up",
+        operation_id="t-nl-except",
+        now=_NOW + timedelta(minutes=7),
+    )
+    assert conf_except.wrote_state is True
+    assert conf_except.queue_size == _TWO
+    assert {c.current_version.payload.study_form for c in chat1.get_queue()} == {
+        "to wrap up",
+        "to double-check",
+    }
