@@ -1,0 +1,66 @@
+[project]
+name = "reword-assistant"
+version = "0.1.0"
+requires-python = ">=3.14,<3.15"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0,<3",
+    "pytest>=9.2.0,<10",
+    "ruff>=0.17.8,<0.18",
+    "ty>=1.5.0,<2",
+]
+
+[tool.pytest]
+testpaths = ["tests"]
+strict = true
+filterwarnings = ["error"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+enable_error_code = ["ignore-without-code", "possibly-undefined", "redundant-expr"]
+disallow_any_decorated = true
+disallow_any_explicit = true
+disallow_any_expr = true
+disallow_any_unimported = true
+warn_unreachable = true
+
+[tool.ty.environment]
+python-version = "3.14"
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ruff]
+target-version = "py314"
+preview = true
+
+[tool.ruff.format]
+quote-style = "double"
+skip-magic-trailing-comma = true
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "missing-copyright-notice",
+    "missing-trailing-comma",
+    "undocumented-public-module",
+    "undocumented-public-class",
+    "undocumented-public-method",
+    "undocumented-public-function",
+    "undocumented-public-package",
+    "undocumented-magic-method",
+    "undocumented-public-init",
+    "incorrect-blank-line-before-class-docstring",
+    "multiline-docstring-summary-on-first-line",
+    "single-line-implicit-string-concatenation",
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["assert"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+split-on-trailing-comma = false
