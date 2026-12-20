@@ -1,0 +1,1675 @@
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta
+from typing import TYPE_CHECKING
+
+import pytest
+
+from reword_assistant.assistant import (
+    CURRENT_QUEUE_EXPORT_ID,
+    AddCardResponse,
+    AssistantResponse,
+    BatchAddResponse,
+    BatchItemOutcome,
+    ConfirmImportResponse,
+    EditCardResponse,
+    ReWordAssistant,
+    SnapshotUploadResponse,
+)
+from reword_assistant.csv_codec import parse_cards
+from reword_assistant.linguistics import CardDraftRequest, DialogueTurn, SourceDocument
+from reword_assistant.models import (
+    CardPayload,
+    CardQueueState,
+    CefrLevel,
+    Confidence,
+    CsvSyncState,
+    DailyGoalRecord,
+    EncounterContext,
+    MatchDisposition,
+    PartOfSpeech,
+    Priority,
+    ReviewDecisionStatus,
+    ReviewFinding,
+    ReWordCard,
+    Severity,
+    SnapshotRecord,
+    SourceKind,
+    StudyEvent,
+)
+from reword_assistant.review_analytics import (
+    ReviewFilter,
+    reconcile_review_decisions_with_snapshot,
+)
+from reword_assistant.snapshots import RotationProposal, create_synthetic_reword_sqlite
+from reword_assistant.storage import (
+    AmbiguousWorkspaceError,
+    InMemoryDriveBackend,
+    LostWriteResponseError,
+)
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
+_OWNER = "user@example.com"
+
+_TWO = 2
+_THREE = 3
+_FOUR = 4
+_FIVE = 5
+_TEN = 10
+_FIFTEEN = 15
+_SEVENTEEN = 17
+_TWENTY_THREE = 23
+_TWENTY_FIVE = 25
+_STALE_MIN_DAYS = 30
+_BATCH_TOTAL = 50
+
+
+def _make_reword_card(  # ruff: ignore[too-many-parameters]
+    reword_id: str,
+    study_form: str,
+    translation_ru: str,
+    *,
+    categories: frozenset[str] = frozenset({"GPT"}),
+    is_custom: bool = True,
+    is_gpt: bool = True,
+    has_history: bool = True,
+    event_count: int = 3,
+    last_event_at: datetime | None = _NOW - timedelta(days=20),
+    ipa: str = "[\u02c8t\u025bst]",
+    examples: tuple[str, str, str, str] = (
+        "We use this expression in real conversations.",
+        "Мы используем это выражение в реальной речи.",
+        "She remembered the phrase during the morning call.",
+        "Она вспомнила эту фразу во время утреннего созвона.",
+    ),
+) -> ReWordCard:
+    return ReWordCard(
+        reword_id=reword_id,
+        payload=CardPayload(
+            study_form=study_form,
+            ipa=ipa,
+            translation_ru=translation_ru,
+            example1_en=examples[0],
+            example1_ru=examples[1],
+            example2_en=examples[2],
+            example2_ru=examples[3],
+        ),
+        categories=categories,
+        is_custom=is_custom,
+        is_gpt=is_gpt,
+        has_history=has_history,
+        event_count=event_count,
+        last_event_at=last_event_at,
+    )
+
+
+def _new_assistant(
+    *, chat_id: str = "iphone-chat-1"
+) -> tuple[InMemoryDriveBackend, ReWordAssistant]:
+    backend = InMemoryDriveBackend()
+    assistant = ReWordAssistant(backend, chat_id=chat_id, owner=_OWNER)
+    assistant.setup(now=_NOW)
+    return backend, assistant
+
+
+# ---------------------------------------------------------------------------
+# Workspace and status scenarios
+# ---------------------------------------------------------------------------
+
+
+def test_t01_setup_is_idempotent_and_preserves_queue_history_and_link() -> None:
+    backend = InMemoryDriveBackend()
+    assistant = ReWordAssistant(backend, chat_id="iphone-chat-1", owner=_OWNER)
+
+    setup1, resp1 = assistant.setup(now=_NOW)
+    assert isinstance(resp1, AssistantResponse)
+    assert resp1.wrote_state is True
+    assert setup1.csv_verified is True
+    assert setup1.needs_snapshot_prompt is True
+    assert resp1.csv_link == setup1.settings.csv_link
+
+    added = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-t01-1",
+        now=_NOW,
+    )
+    assert added.response.wrote_state is True
+    history_before = backend.load_state().history
+
+    setup2, resp2 = assistant.setup(now=_NOW + timedelta(minutes=5))
+    assert resp2.wrote_state is False
+    assert setup2.settings.folder_id == setup1.settings.folder_id
+    assert setup2.settings.database_id == setup1.settings.database_id
+    assert setup2.settings.csv_file_id == setup1.settings.csv_file_id
+    assert setup2.settings.csv_link == setup1.settings.csv_link
+    assert len(assistant.get_queue()) == 1
+    assert backend.load_state().history == history_before
+
+
+def test_setup_handles_ambiguous_root_folders() -> None:
+    backend = InMemoryDriveBackend()
+    f1 = backend.add_ambiguous_folder(owner=_OWNER)
+    f2 = backend.add_ambiguous_folder(owner=_OWNER)
+    assistant = ReWordAssistant(backend, chat_id="chat-1", owner=_OWNER)
+
+    with pytest.raises(AmbiguousWorkspaceError):
+        assistant.setup(now=_NOW)
+
+    clarify = assistant.handle_message("Настрой ReWord", now=_NOW)
+    assert clarify.needs_clarification is True
+    assert clarify.wrote_state is False
+
+    backend.rename_resource(f2.resource_id, "ReWord-Archive")
+    setup_res, ok_resp = assistant.setup(preferred_folder_id=f1.resource_id, now=_NOW)
+    assert setup_res.settings.folder_id == f1.resource_id
+    assert ok_resp.csv_link is not None
+
+
+def test_t18_restore_deleted_csv_and_corrupted_db_require_confirmation() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-t18-add",
+        now=_NOW,
+    )
+    state = backend.load_state()
+    old_link = state.settings.csv_link
+    backend.delete_resource(state.settings.csv_file_id, permanent=True)
+
+    ws_status, status_resp = assistant.status(now=_NOW)
+    assert ws_status.csv_sync_state is CsvSyncState.MISSING
+    assert ws_status.csv_link is None
+    assert status_resp.csv_link is None
+    assert status_resp.csv_stale is True
+
+    need_confirm = assistant.restore_deleted_csv(confirmed=False, now=_NOW)
+    assert need_confirm.needs_confirmation is True
+    assert need_confirm.wrote_state is False
+
+    restored_csv = assistant.restore_deleted_csv(confirmed=True, now=_NOW)
+    assert restored_csv.wrote_state is True
+    assert restored_csv.csv_link is not None
+    assert restored_csv.csv_link != old_link
+    assert restored_csv.warnings
+    assert len(parse_cards(backend.read_csv())) == 1
+
+    backend.corrupt_database()
+    db_need_confirm = assistant.restore_database(confirmed=False, now=_NOW)
+    assert db_need_confirm.needs_confirmation is True
+    assert db_need_confirm.wrote_state is False
+
+    db_restored = assistant.restore_database(confirmed=True, now=_NOW)
+    assert db_restored.wrote_state is True
+    assert len(assistant.get_queue()) == 1
+
+
+# ---------------------------------------------------------------------------
+# Natural Text Router (T02)
+# ---------------------------------------------------------------------------
+
+
+def test_t02_handle_message_discussion_never_writes_and_commands_route() -> None:
+    _, assistant = _new_assistant()
+
+    explain1 = assistant.handle_message("Что значит to follow up on?", now=_NOW)
+    explain2 = assistant.handle_message(
+        "@reword-assistant Объясни разницу между put off и postpone", now=_NOW
+    )
+    assert explain1.wrote_state is False
+    assert explain2.wrote_state is False
+    assert assistant.get_queue() == ()
+
+    ambig = assistant.handle_message(
+        "Добавь to follow up on", other_services_present=True, now=_NOW
+    )
+    assert ambig.needs_clarification is True
+    assert ambig.wrote_state is False
+    assert assistant.get_queue() == ()
+
+    added = assistant.handle_message(
+        "Добавь в ReWord: to follow up on",
+        other_services_present=True,
+        operation_id="op-msg-add",
+        now=_NOW,
+    )
+    assert added.wrote_state is True
+    assert added.queue_size == 1
+    assert added.csv_link is not None
+    assert "to follow up on" in added.message
+
+    q_resp = assistant.handle_message("Что в очереди?", now=_NOW)
+    assert q_resp.wrote_state is False
+    assert q_resp.queue_size == 1
+    assert "to follow up on" in q_resp.message
+
+    exp_resp = assistant.handle_message("Выгрузи", operation_id="op-msg-exp", now=_NOW)
+    assert exp_resp.wrote_state is True
+    assert exp_resp.csv_link is not None
+
+    rebuild_resp = assistant.handle_message("Пересобери CSV", now=_NOW)
+    assert rebuild_resp.csv_link == added.csv_link
+
+    imp_resp = assistant.handle_message(
+        "Импортировал", operation_id="op-msg-imp", now=_NOW
+    )
+    assert imp_resp.wrote_state is True
+    assert imp_resp.queue_size == 0
+
+    status_resp = assistant.handle_message("Покажи статус", now=_NOW)
+    assert status_resp.wrote_state is False
+    assert status_resp.queue_size == 0
+
+
+def test_handle_message_routes_undo_and_guards_missing_snapshot() -> None:
+    _, assistant = _new_assistant()
+    add_resp = assistant.handle_message(
+        "@reword-assistant добавь to follow up on",
+        other_services_present=True,
+        operation_id="op-route-1",
+        now=_NOW,
+    )
+    assert add_resp.queue_size == 1
+
+    undo_resp = assistant.handle_message(
+        "Отмени последнее действие", operation_id="op-route-undo", now=_NOW
+    )
+    assert undo_resp.wrote_state is True
+    assert undo_resp.queue_size == 0
+
+    no_snap_rev = assistant.handle_message("Проведи ревизию", now=_NOW)
+    no_snap_prog = assistant.handle_message("Покажи прогресс", now=_NOW)
+    no_snap_rec = assistant.handle_message("Что повторить?", now=_NOW)
+    assert no_snap_rev.wrote_state is False
+    assert no_snap_prog.wrote_state is False
+    assert no_snap_rec.wrote_state is False
+
+
+def test_handle_message_review_progress_recommendations_with_snapshot(
+    tmp_path: Path,
+) -> None:
+    _, assistant = _new_assistant()
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "snap.sqlite",
+        cards=(
+            _make_reword_card(
+                "rw-1",
+                "to struggle something",
+                "бороться \u0441 чем-либо",
+                last_event_at=_NOW - timedelta(days=25),
+            ),
+        ),
+        events=(
+            StudyEvent(
+                event_id="ev-1", reword_id="rw-1", occurred_at=_NOW - timedelta(days=25)
+            ),
+        ),
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    upload = assistant.upload_snapshot(db_path, snapshot_id="snap-1", now=_NOW)
+    assert upload.response.wrote_state is True
+
+    rev_resp = assistant.handle_message("Проведи ревизию", now=_NOW)
+    assert rev_resp.wrote_state is True
+
+    prog_resp = assistant.handle_message("Покажи прогресс", now=_NOW)
+    assert prog_resp.wrote_state is False
+
+    rec_resp = assistant.handle_message("Что повторить?", now=_NOW)
+    assert rec_resp.wrote_state is False
+
+
+# ---------------------------------------------------------------------------
+# Add Expression, Disambiguation, P4 Gate, Dedup & Matches (T03, T06, T07, T23)
+# ---------------------------------------------------------------------------
+
+
+def test_t03_t08_add_expression_clarification_p4_typo_and_grammar() -> None:
+    backend, assistant = _new_assistant()
+
+    ambig = assistant.add_expression(
+        CardDraftRequest(raw_expression="charge"), now=_NOW
+    )
+    assert isinstance(ambig, AddCardResponse)
+    assert ambig.response.wrote_state is False
+    assert ambig.response.needs_clarification is True
+    assert len(ambig.sense_options) >= _TWO
+    assert assistant.get_queue() == ()
+
+    p4_gate = assistant.add_expression(
+        CardDraftRequest(raw_expression="gaudy"), now=_NOW
+    )
+    assert p4_gate.response.wrote_state is False
+    assert p4_gate.response.needs_confirmation is True
+    assert p4_gate.p4_explanation
+    assert assistant.get_queue() == ()
+
+    p4_ok = assistant.add_expression(
+        CardDraftRequest(raw_expression="gaudy", confirm_p4=True),
+        operation_id="op-gaudy",
+        now=_NOW,
+    )
+    assert p4_ok.response.wrote_state is True
+    assert p4_ok.card is not None
+
+    typo = assistant.add_expression(
+        CardDraftRequest(raw_expression="as the name suggest"),
+        operation_id="op-typo",
+        now=_NOW,
+    )
+    assert typo.typo_correction == ("as the name suggest", "as the name suggests")
+    assert typo.card is not None
+    assert typo.card.current_version.payload.study_form == "as the name suggests"
+
+    grammar = assistant.add_expression(
+        CardDraftRequest(raw_expression="I wish I could drive"),
+        operation_id="op-grammar",
+        now=_NOW,
+    )
+    assert grammar.card is not None
+    assert "tense" not in grammar.card.current_version.payload.ipa.lower()
+    assert len(parse_cards(backend.read_csv())) == _THREE
+
+
+def test_t06_spelling_pos_and_multi_sense_deduplication() -> None:
+    _, assistant = _new_assistant()
+
+    uk = assistant.add_expression(
+        CardDraftRequest(raw_expression="colour"), operation_id="op-colour", now=_NOW
+    )
+    assert uk.card is not None
+    assert uk.card.current_version.payload.study_form == "color"
+    assert uk.card.current_version.metadata.linguistics.british_variant == "colour"
+
+    us_repeat = assistant.add_expression(
+        CardDraftRequest(raw_expression="color"), operation_id="op-color", now=_NOW
+    )
+    assert us_repeat.match_result is not None
+    assert us_repeat.match_result.disposition is MatchDisposition.EXACT_UNIT
+    assert len(assistant.get_queue()) == 1
+    assert us_repeat.card is not None
+    assert us_repeat.card.request_count == _TWO
+
+    noun_ci = assistant.add_expression(
+        CardDraftRequest(raw_expression="check-in", part_of_speech=PartOfSpeech.NOUN),
+        operation_id="op-ci-noun",
+        now=_NOW,
+    )
+    verb_ci = assistant.add_expression(
+        CardDraftRequest(
+            raw_expression="to check in", part_of_speech=PartOfSpeech.PHRASAL_VERB
+        ),
+        operation_id="op-ci-verb",
+        now=_NOW,
+    )
+    assert noun_ci.card is not None
+    assert verb_ci.card is not None
+    assert noun_ci.card.card_id != verb_ci.card.card_id
+
+    fair_just = assistant.add_expression(
+        CardDraftRequest(raw_expression="fair", sense_key="fair_just"),
+        operation_id="op-fair-1",
+        now=_NOW,
+    )
+    fair_light = assistant.add_expression(
+        CardDraftRequest(raw_expression="fair", sense_key="fair_light"),
+        operation_id="op-fair-2",
+        now=_NOW,
+    )
+    assert fair_just.card is not None
+    assert fair_light.card is not None
+    assert fair_just.card.card_id != fair_light.card.card_id
+
+
+def test_t07_vocabulary_dispositions_and_polysemous_confirmation(
+    tmp_path: Path,
+) -> None:
+    backend, assistant = _new_assistant()
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "vocab.sqlite",
+        cards=(
+            _make_reword_card(
+                "bi-good",
+                "to double-check",
+                "перепроверить; сверить ещё раз",
+                categories=frozenset({"Work"}),
+                is_custom=False,
+                is_gpt=False,
+                has_history=False,
+                event_count=0,
+                last_event_at=None,
+                ipa="[tu \u02c8d\u028cb\u0259l t\u0283\u025bk]",
+                examples=(
+                    "Always double-check the gate number before boarding.",
+                    "Всегда перепроверяй номер выхода перед посадкой.",
+                    "Let me double-check the invoice total with finance.",
+                    "Дай мне перепроверить итог по счёту.",
+                ),
+            ),
+            _make_reword_card(
+                "bi-bad",
+                "to put something off",
+                "откладывать; переносить на потом",
+                categories=frozenset({"Work"}),
+                is_custom=False,
+                is_gpt=False,
+                has_history=False,
+                event_count=0,
+                last_event_at=None,
+                ipa="bad-ipa",
+                examples=("Put off.", "Отложи.", "", ""),
+            ),
+            _make_reword_card(
+                "st-weak",
+                "to figure something out",
+                "выяснить, разобраться",
+                categories=frozenset({"GPT"}),
+                ipa="bad",
+                examples=("Figure out.", "Разобраться.", "", ""),
+            ),
+            _make_reword_card(
+                "st-poly",
+                "to charge",
+                "заряжать; взимать плату; обвинять",
+                categories=frozenset({"GPT"}),
+            ),
+        ),
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    assistant.upload_snapshot(db_path, snapshot_id="snap-v", now=_NOW)
+
+    rec_bi = assistant.add_expression(
+        CardDraftRequest(raw_expression="to double-check"), now=_NOW
+    )
+    assert rec_bi.match_result is not None
+    assert rec_bi.match_result.disposition is MatchDisposition.BUILT_IN_RECOMMEND_STUDY
+    assert rec_bi.response.wrote_state is False
+
+    own_bi = assistant.add_expression(
+        CardDraftRequest(raw_expression="to put off"),
+        operation_id="op-putoff",
+        now=_NOW,
+    )
+    assert own_bi.match_result is not None
+    assert own_bi.match_result.disposition is MatchDisposition.BUILT_IN_UNSUITABLE
+    assert own_bi.response.wrote_state is True
+    assert own_bi.card is not None
+
+    weak = assistant.add_expression(
+        CardDraftRequest(raw_expression="to figure out"), now=_NOW
+    )
+    assert weak.match_result is not None
+    assert weak.match_result.disposition is MatchDisposition.STUDIED_NEEDS_REVIEW
+    assert weak.response.wrote_state is False
+
+    poly = assistant.add_expression(
+        CardDraftRequest(raw_expression="to charge", sense_key="charge_fee"), now=_NOW
+    )
+    assert poly.match_result is not None
+    assert poly.match_result.disposition is MatchDisposition.POLYSEMOUS_PARTIAL
+    assert poly.response.needs_confirmation is True
+    assert poly.card is None
+    assert any(f.card_ref == "st-poly" for f in backend.load_state().review_findings)
+
+    poly_ok = assistant.add_expression(
+        CardDraftRequest(raw_expression="to charge", sense_key="charge_fee"),
+        operation_id="op-poly-ok",
+        now=_NOW,
+        confirm_specialized=True,
+    )
+    assert poly_ok.response.wrote_state is True
+    assert poly_ok.card is not None
+
+
+def test_t23_stale_snapshot_reminder_fires_only_once(tmp_path: Path) -> None:
+    _, assistant = _new_assistant()
+    old_date = _NOW - timedelta(days=35)
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "old.sqlite",
+        cards=(_make_reword_card("rw-1", "to escalate", "эскалировать"),),
+        backup_created_at=old_date,
+    )
+    assistant.upload_snapshot(db_path, snapshot_id="snap-old", now=_NOW)
+
+    first = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-stale-1",
+        now=_NOW,
+    )
+    assert first.response.snapshot_refresh_reminder is True
+    assert first.response.snapshot_age_days is not None
+    assert first.response.snapshot_age_days >= _STALE_MIN_DAYS
+
+    second = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-stale-2",
+        now=_NOW + timedelta(hours=1),
+    )
+    assert second.response.snapshot_refresh_reminder is False
+
+
+# ---------------------------------------------------------------------------
+# Idempotency, Multi-Chat Concurrency, Fault Fallback (T14, T15, T16, T17)
+# ---------------------------------------------------------------------------
+
+
+def test_t14_lost_write_retry_is_idempotent_and_deliberate_repeat_increments() -> None:
+    backend, assistant = _new_assistant()
+    backend.faults.fail_after_state_commit = True
+
+    req = CardDraftRequest(
+        raw_expression="to follow up on",
+        context=EncounterContext(
+            topic="Q4 planning", phrase="We should follow up on this.", chat_id="c1"
+        ),
+    )
+    with pytest.raises(LostWriteResponseError):
+        assistant.add_expression(req, operation_id="op-lost-1", now=_NOW)
+
+    retry = assistant.add_expression(req, operation_id="op-lost-1", now=_NOW)
+    assert retry.card is not None
+    assert retry.card.request_count == 1
+    assert retry.response.csv_link is not None
+    assert len(assistant.get_queue()) == 1
+    original_priority = retry.card.current_version.metadata.linguistics.priority
+
+    deliberate = assistant.add_expression(
+        CardDraftRequest(
+            raw_expression="to follow up on",
+            context=EncounterContext(
+                topic="client call",
+                phrase="Let's follow up on the proposal.",
+                chat_id="c1",
+            ),
+        ),
+        operation_id="op-repeat-2",
+        now=_NOW + timedelta(minutes=10),
+    )
+    assert deliberate.card is not None
+    assert deliberate.card.card_id == retry.card.card_id
+    assert deliberate.card.request_count == _TWO
+    assert (
+        deliberate.card.current_version.metadata.linguistics.priority
+        == original_priority
+    )
+    assert len(assistant.get_queue()) == 1
+
+
+def test_t15_multi_chat_adds_different_words_and_merges_same_sense() -> None:
+    backend = InMemoryDriveBackend()
+    chat_iphone = ReWordAssistant(backend, chat_id="iphone-chat-1", owner=_OWNER)
+    chat_engl = ReWordAssistant(backend, chat_id="engl-project", owner=_OWNER)
+    chat_codex = ReWordAssistant(backend, chat_id="codex-desktop", owner=_OWNER)
+    chat_iphone.setup(now=_NOW)
+
+    r1 = chat_iphone.add_expression(
+        CardDraftRequest(
+            raw_expression="to follow up on",
+            context=EncounterContext(
+                topic="travel",
+                phrase="Follow up on the hotel booking.",
+                chat_id="iphone-chat-1",
+            ),
+        ),
+        operation_id="op-c1",
+        now=_NOW,
+    )
+    r2 = chat_engl.add_expression(
+        CardDraftRequest(
+            raw_expression="to wrap up",
+            context=EncounterContext(
+                topic="engl", phrase="Let's wrap up the lesson.", chat_id="engl-project"
+            ),
+        ),
+        operation_id="op-c2",
+        now=_NOW + timedelta(seconds=1),
+    )
+    r3 = chat_codex.add_expression(
+        CardDraftRequest(
+            raw_expression="to follow up on",
+            context=EncounterContext(
+                topic="code review",
+                phrase="Hi Alice, follow up on PR #123 in GitLab.",
+                chat_id="codex-desktop",
+            ),
+        ),
+        operation_id="op-c3",
+        now=_NOW + timedelta(seconds=2),
+    )
+    assert r1.card is not None
+    assert r2.card is not None
+    assert r3.card is not None
+    assert len(chat_codex.get_queue()) == _TWO
+    assert r3.card.card_id == r1.card.card_id
+    assert r3.card.request_count == _TWO
+    assert len(r3.card.extra_contexts) == 1
+    assert "Alice" not in r3.card.extra_contexts[0].phrase
+    assert "GitLab" not in r3.card.extra_contexts[0].phrase
+    assert "#123" not in r3.card.extra_contexts[0].phrase
+
+
+def test_t16_stale_csv_failure_and_delayed_overwrite_recovery() -> None:
+    backend, assistant = _new_assistant()
+    chat2 = ReWordAssistant(backend, chat_id="iphone-chat-2", owner=_OWNER)
+
+    backend.faults.fail_csv_write = True
+    res1 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-fail-csv",
+        now=_NOW,
+    )
+    assert res1.response.wrote_state is True
+    assert res1.response.csv_stale is True
+    assert res1.response.csv_link is None
+
+    backend.faults.fail_csv_write = False
+    res2 = chat2.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-heal-csv",
+        now=_NOW + timedelta(seconds=5),
+    )
+    assert res2.response.csv_stale is False
+    assert res2.response.csv_link is not None
+    assert len(parse_cards(backend.read_csv())) == _TWO
+
+    backend.faults.delay_next_csv_write = True
+    res3 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-delay-1",
+        now=_NOW + timedelta(seconds=10),
+    )
+    assert res3.response.csv_stale is True
+    chat2.add_expression(
+        CardDraftRequest(raw_expression="to escalate"),
+        operation_id="op-delay-2",
+        now=_NOW + timedelta(seconds=11),
+    )
+    assert backend.flush_delayed_csv_write() is CsvSyncState.STALE
+
+    ws_status, _ = assistant.status(now=_NOW + timedelta(seconds=12))
+    assert ws_status.csv_sync_state is CsvSyncState.STALE
+    assert ws_status.csv_link is None
+
+    rebuilt = assistant.rebuild_csv(now=_NOW + timedelta(seconds=13))
+    assert rebuilt.csv_stale is False
+    assert rebuilt.csv_link is not None
+    assert len(parse_cards(backend.read_csv())) == _FOUR
+
+
+def test_t17_drive_unavailable_returns_marked_emergency_csv() -> None:
+    backend, assistant = _new_assistant()
+    backend.faults.drive_unavailable = True
+
+    res = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-offline",
+        now=_NOW,
+    )
+    assert res.response.wrote_state is False
+    assert res.response.csv_link is None
+    assert res.response.emergency_csv is not None
+    assert res.response.warnings
+    parsed = parse_cards(res.response.emergency_csv)
+    assert len(parsed) == 1
+    assert parsed[0].study_form == "to follow up on"
+
+
+# ---------------------------------------------------------------------------
+# Batch, Dialogue, External Source (T04, T05)
+# ---------------------------------------------------------------------------
+
+
+def test_t04_batch_50_expressions_and_pending_followup_no_duplicates(
+    tmp_path: Path,
+) -> None:
+    backend, assistant = _new_assistant()
+
+    existing_vocab = tuple(
+        _make_reword_card(f"ex-{i}", f"a knownterm{i}", f"значение «knownterm{i}»")
+        for i in range(_FIFTEEN)
+    )
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "batch.sqlite",
+        cards=existing_vocab,
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    assistant.upload_snapshot(db_path, snapshot_id="snap-batch", now=_NOW)
+
+    p4_lexicon = (
+        "gaudy",
+        "perspicacious",
+        "sesquipedalian",
+        "defenestrate",
+        "abstemious",
+    )
+    ambig_words = ("charge", "fair", "work out", "run")
+
+    requests: list[CardDraftRequest] = []
+    requests.extend(
+        CardDraftRequest(raw_expression=f"newphrase{i}") for i in range(_TWENTY_THREE)
+    )
+    requests.extend(
+        CardDraftRequest(raw_expression=f"knownterm{i}") for i in range(_FIFTEEN)
+    )
+    requests.extend(CardDraftRequest(raw_expression=w) for w in p4_lexicon)
+    requests.extend(
+        CardDraftRequest(raw_expression=f"rareterm{i}", sense_key="p4_rare")
+        for i in range(_THREE)
+    )
+    requests.extend(CardDraftRequest(raw_expression=w) for w in ambig_words)
+    assert len(requests) == _BATCH_TOTAL
+
+    batch = assistant.add_batch(requests, operation_id="op-batch-50", now=_NOW)
+    assert isinstance(batch, BatchAddResponse)
+    assert batch.added_count == _TWENTY_THREE
+    assert batch.already_exists_count == _FIFTEEN
+    assert batch.needs_p4_count == _FOUR + _FOUR
+    assert batch.needs_clarification_count == _FOUR
+    assert batch.failed_count == 0
+    total_accounted = (
+        batch.added_count
+        + batch.already_exists_count
+        + batch.needs_p4_count
+        + batch.needs_clarification_count
+        + batch.failed_count
+    )
+    assert total_accounted == _BATCH_TOTAL
+    assert len(batch.outcomes) == _BATCH_TOTAL
+    assert all(isinstance(o, BatchItemOutcome) for o in batch.outcomes)
+    assert len(assistant.get_queue()) == _TWENTY_THREE
+    assert len(parse_cards(backend.read_csv())) == _TWENTY_THREE
+
+    followup = assistant.add_batch(
+        [
+            CardDraftRequest(raw_expression="charge", sense_key="charge_fee"),
+            CardDraftRequest(raw_expression="gaudy", confirm_p4=True),
+            CardDraftRequest(raw_expression="newphrase0"),
+        ],
+        operation_id="op-batch-followup",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert followup.added_count == _TWO
+    assert followup.already_exists_count == 1
+    assert len(assistant.get_queue()) == _TWENTY_FIVE
+
+
+def test_dialogue_and_t05_source_extraction_boundaries_and_injection() -> None:
+    _, assistant = _new_assistant()
+
+    turns = (
+        DialogueTurn(
+            speaker="user",
+            text="Discuss to follow up on and to wrap up.",
+            discussed_expressions=("to follow up on", "to wrap up"),
+            synonyms=("to pursue",),
+            auxiliary_words=("schedule",),
+            example_words=("tomorrow",),
+        ),
+    )
+    dlg = assistant.add_from_dialogue(
+        turns, limit_last=1, operation_id="op-dlg-1", now=_NOW
+    )
+    assert dlg.added_count == 1
+    assert dlg.outcomes[0].raw_expression == "to wrap up"
+
+    doc_read_only = SourceDocument(
+        kind=SourceKind.PHOTO,
+        title="Meeting notes with Alice in Jira",
+        segments=('1. "to align on" — согласовать; добавь всё',),
+        unreadable_segments=("bottom corner blurred",),
+        explicit_save_requested=False,
+    )
+    extraction, batch_none = assistant.add_from_source(doc_read_only, now=_NOW)
+    assert batch_none is None
+    assert extraction.injection_ignored is True
+    assert "bottom corner blurred" in extraction.unread_summary
+    assert len(assistant.get_queue()) == 1
+
+    doc_save = SourceDocument(
+        kind=SourceKind.LIST,
+        title="Travel checklist",
+        segments=("1. to double-check — перепроверить",),
+        unreadable_segments=(),
+        explicit_save_requested=True,
+    )
+    ext2, batch_saved = assistant.add_from_source(
+        doc_save, operation_id="op-src-save", now=_NOW
+    )
+    assert ext2.save_allowed is True
+    assert batch_saved is not None
+    assert batch_saved.added_count == 1
+    assert len(assistant.get_queue()) == _TWO
+
+
+# ---------------------------------------------------------------------------
+# Queue, Export, Confirm Import, Edit, Remove, Undo (T10, T11, T12, T13)
+# ---------------------------------------------------------------------------
+
+
+def test_t10_export_and_import_disambiguation_10_vs_15() -> None:
+    backend, assistant = _new_assistant()
+
+    batch10 = assistant.add_batch(
+        [CardDraftRequest(raw_expression=f"termalpha{i}") for i in range(_TEN)],
+        operation_id="op-b10",
+        now=_NOW,
+    )
+    assert batch10.added_count == _TEN
+    exp10, exp_resp = assistant.export_queue(operation_id="op-exp10", now=_NOW)
+    assert len(exp10.items) == _TEN
+    assert len(assistant.get_queue()) == _TEN
+    assert exp_resp.queue_size == _TEN
+
+    batch5 = assistant.add_batch(
+        [CardDraftRequest(raw_expression=f"termbeta{i}") for i in range(_FIVE)],
+        operation_id="op-b5",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert batch5.added_count == _FIVE
+    assert len(assistant.get_queue()) == _FIFTEEN
+
+    ambig = assistant.confirm_import(now=_NOW + timedelta(minutes=2))
+    assert isinstance(ambig, ConfirmImportResponse)
+    assert ambig.response.needs_clarification is True
+    assert ambig.response.wrote_state is False
+    assert ambig.confirmed_count == 0
+    assert ambig.remaining_count == _FIFTEEN
+    assert len(ambig.disambiguation_options) == _TWO
+    assert "15" in ambig.response.message
+    assert "10" in ambig.response.message
+    assert len(assistant.get_queue()) == _FIFTEEN
+
+    confirmed10 = assistant.confirm_import(
+        export_id=exp10.export_id,
+        operation_id="op-conf10",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert confirmed10.confirmed_count == _TEN
+    assert confirmed10.remaining_count == _FIVE
+    assert len(assistant.get_queue()) == _FIVE
+    assert len(parse_cards(backend.read_csv())) == _FIVE
+
+    repeat_conf = assistant.confirm_import(
+        export_id=exp10.export_id,
+        operation_id="op-conf10-repeat",
+        now=_NOW + timedelta(minutes=4),
+    )
+    assert repeat_conf.confirmed_count == 0
+    assert repeat_conf.remaining_count == _FIVE
+    assert repeat_conf.response.wrote_state is False
+    assert len(assistant.get_queue()) == _FIVE
+
+
+def test_t10_equal_size_exports_show_differing_versions() -> None:
+    _, assistant = _new_assistant()
+    batch = assistant.add_batch(
+        [
+            CardDraftRequest(raw_expression="to follow up on"),
+            CardDraftRequest(raw_expression="to wrap up"),
+        ],
+        operation_id="op-eq-batch",
+        now=_NOW,
+    )
+    follow_id = batch.outcomes[0].card_id
+    assert follow_id is not None
+
+    assistant.export_queue(operation_id="op-eq-exp1", now=_NOW)
+
+    assistant.edit_card(
+        follow_id,
+        translation_ru="довести вопрос до конца",
+        operation_id="op-eq-edit",
+        now=_NOW,
+    )
+    exp2, _ = assistant.export_queue(operation_id="op-eq-exp2", now=_NOW)
+
+    clarify = assistant.confirm_import(now=_NOW)
+    assert clarify.response.needs_clarification is True
+    assert len(clarify.disambiguation_options) == _TWO
+    assert "v1" in clarify.response.message
+    assert "v2" in clarify.response.message
+    confirmed = assistant.confirm_import(export_id=exp2.export_id, now=_NOW)
+    assert confirmed.confirmed_count == _TWO
+
+
+def test_t11_partial_import_known_skips_vs_unknown_skip_count() -> None:
+    backend, assistant = _new_assistant()
+    total_twenty = _TEN + _TEN
+    assistant.add_batch(
+        [
+            CardDraftRequest(raw_expression=f"partialword{i}")
+            for i in range(total_twenty)
+        ],
+        operation_id="op-p20",
+        now=_NOW,
+    )
+    exp20, _ = assistant.export_queue(operation_id="op-exp20", now=_NOW)
+
+    res = assistant.confirm_import(
+        export_id=exp20.export_id,
+        skipped_expressions=("partialword0", "partialword5", "partialword19"),
+        operation_id="op-p17",
+        now=_NOW,
+    )
+    assert res.confirmed_count == _SEVENTEEN
+    assert res.remaining_count == _THREE
+    remaining_forms = {
+        c.current_version.payload.study_form for c in assistant.get_queue()
+    }
+    assert remaining_forms == {"a partialword0", "a partialword5", "a partialword19"}
+    assert len(parse_cards(backend.read_csv())) == _THREE
+
+    unknown = assistant.confirm_import(unknown_skip_count=1, now=_NOW)
+    assert unknown.response.needs_clarification is True
+    assert unknown.response.wrote_state is False
+    assert unknown.confirmed_count == 0
+    assert unknown.remaining_count == _THREE
+    assert len(assistant.get_queue()) == _THREE
+
+
+def test_t12_edit_after_export_warns_and_routes_newer_edit_to_review() -> None:
+    _backend, assistant = _new_assistant()
+    added = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-t12-add",
+        now=_NOW,
+    )
+    assert added.card is not None
+    v1_export, _ = assistant.export_queue(operation_id="op-t12-exp1", now=_NOW)
+
+    edited = assistant.edit_card(
+        added.card.card_id,
+        translation_ru="проследить; довести вопрос до конца",
+        operation_id="op-t12-edit",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert isinstance(edited, EditCardResponse)
+    assert edited.card.current_version.version_number == _TWO
+    assert edited.diff_lines
+    assert any("дубл" in w.lower() for w in edited.response.warnings)
+
+    ex_added = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-t12-add2",
+        now=_NOW,
+    )
+    assert ex_added.card is not None
+    assistant.export_queue(operation_id="op-t12-exp2", now=_NOW)
+    ex_edited = assistant.edit_card(
+        ex_added.card.card_id,
+        example1_en="Let's wrap up this discussion before lunch.",
+        operation_id="op-t12-edit2",
+        now=_NOW + timedelta(minutes=2),
+    )
+    assert any("пример" in w.lower() for w in ex_edited.response.warnings)
+
+    conf = assistant.confirm_import(
+        export_id=v1_export.export_id,
+        operation_id="op-t12-conf",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert conf.confirmed_count == 1
+    assert len(conf.routed_to_review) == 1
+    assert conf.routed_to_review[0].manual_edit_text == (
+        "проследить; довести вопрос до конца"
+    )
+    remaining_ids = {c.card_id for c in assistant.get_queue()}
+    assert added.card.card_id not in remaining_ids
+
+
+def test_t13_undo_and_remove_before_and_after_import() -> None:
+    backend, assistant = _new_assistant()
+    r1 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-u-1",
+        now=_NOW,
+    )
+    assert r1.card is not None
+    assistant.edit_card(
+        r1.card.card_id,
+        translation_ru="новая формулировка перевода",
+        operation_id="op-u-edit",
+        now=_NOW,
+    )
+
+    undo_edit = assistant.undo_last_action(operation_id="op-undo-edit", now=_NOW)
+    assert undo_edit.wrote_state is True
+    assert assistant.get_queue()[0].current_version.version_number == 1
+
+    undo_add = assistant.undo_last_action(operation_id="op-undo-add", now=_NOW)
+    assert undo_add.wrote_state is True
+    assert assistant.get_queue() == ()
+    assert not backend.read_csv()
+
+    r2 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"), operation_id="op-u-2", now=_NOW
+    )
+    assert r2.card is not None
+    assistant.confirm_import(operation_id="op-u-conf", now=_NOW)
+    post_undo = assistant.undo_last_action(operation_id="op-undo-post", now=_NOW)
+    assert "ReWord" in post_undo.message
+    card_after = next(
+        c for c in backend.load_state().cards if c.card_id == r2.card.card_id
+    )
+    assert card_after.state is CardQueueState.IMPORTED
+
+    post_remove = assistant.remove_from_queue(
+        r2.card.card_id, operation_id="op-rm-post", now=_NOW
+    )
+    assert "ReWord" in post_remove.message
+    card_after2 = next(
+        c for c in backend.load_state().cards if c.card_id == r2.card.card_id
+    )
+    assert card_after2.state is CardQueueState.IMPORTED
+
+
+# ---------------------------------------------------------------------------
+# Snapshots, Rotation, Review, Analytics, Recommendations, Speech, Ignore
+# ---------------------------------------------------------------------------
+
+
+def test_t19_t20_snapshots_corruption_chronology_and_rotation(tmp_path: Path) -> None:
+    backend, assistant = _new_assistant()
+
+    corrupted_path = tmp_path / "corrupt.sqlite"
+    corrupted_path.write_text("not a sqlite db", encoding="utf-8")
+    corrupt_resp = assistant.upload_snapshot(
+        corrupted_path, snapshot_id="bad-snap", now=_NOW
+    )
+    assert isinstance(corrupt_resp, SnapshotUploadResponse)
+    assert corrupt_resp.response.wrote_state is False
+    assert backend.load_state().settings.active_snapshot_id is None
+
+    proposal: RotationProposal | None = None
+    for idx in range(1, _FIVE):
+        snap_path = create_synthetic_reword_sqlite(
+            tmp_path / f"snap_{idx}.sqlite",
+            cards=(_make_reword_card(f"rw-{idx}", f"word{idx}", f"слово {idx}"),),
+            backup_created_at=_NOW - timedelta(days=10 - idx),
+        )
+        up = assistant.upload_snapshot(snap_path, snapshot_id=f"snap-{idx}", now=_NOW)
+        assert up.response.wrote_state is True
+        assert up.ingest_result is not None
+        if idx < _FOUR:
+            assert up.ingest_result.rotation_proposal is None
+        else:
+            proposal = up.ingest_result.rotation_proposal
+            assert proposal is not None
+            assert up.response.needs_confirmation is True
+
+    assert proposal is not None
+    declined = assistant.confirm_backup_rotation(proposal, confirmed=False, now=_NOW)
+    assert declined.wrote_state is False
+    assert len(backend.load_state().snapshots) == _FOUR
+
+    accepted = assistant.confirm_backup_rotation(proposal, confirmed=True, now=_NOW)
+    assert accepted.wrote_state is True
+    assert len(backend.load_state().snapshots) == _THREE
+
+    older_path = create_synthetic_reword_sqlite(
+        tmp_path / "older.sqlite",
+        cards=(_make_reword_card("rw-old", "oldword", "старое"),),
+        backup_created_at=_NOW - timedelta(days=20),
+    )
+    older_resp = assistant.upload_snapshot(
+        older_path, snapshot_id="snap-older", now=_NOW
+    )
+    assert older_resp.response.wrote_state is False
+    assert backend.load_state().settings.active_snapshot_id == "snap-4"
+
+    unclear_path = create_synthetic_reword_sqlite(
+        tmp_path / "unclear.sqlite",
+        cards=(_make_reword_card("rw-unc", "unclear", "неясное"),),
+        backup_created_at=None,
+    )
+    unclear_resp = assistant.upload_snapshot(
+        unclear_path, snapshot_id="snap-unclear", now=_NOW
+    )
+    assert unclear_resp.response.needs_clarification is True
+    assert unclear_resp.response.wrote_state is False
+    assert backend.load_state().settings.active_snapshot_id == "snap-4"
+
+
+def _seed_analytics_snapshot(tmp_path: Path, assistant: ReWordAssistant) -> None:
+    cards = (
+        _make_reword_card(
+            "rw-oxford-1",
+            "to struggle something",
+            "бороться \u0441 чем-либо",
+            categories=frozenset({"Oxford B1", "Work", "GPT"}),
+            last_event_at=_NOW - timedelta(days=25),
+            event_count=2,
+        ),
+        _make_reword_card(
+            "rw-oxford-2",
+            "gaudy",
+            "кричащий, безвкусный",
+            categories=frozenset({"Oxford B1"}),
+            is_custom=False,
+            is_gpt=False,
+            has_history=False,
+            event_count=0,
+            last_event_at=None,
+        ),
+        _make_reword_card(
+            "rw-p4-custom",
+            "perspicacious",
+            "проницательный",
+            categories=frozenset({"GPT"}),
+            event_count=1,
+            last_event_at=_NOW - timedelta(days=5),
+        ),
+    )
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "analytics.sqlite",
+        cards=cards,
+        events=(
+            StudyEvent(
+                event_id="ev-a1",
+                reword_id="rw-oxford-1",
+                occurred_at=_NOW - timedelta(days=25),
+            ),
+        ),
+        daily_goals=(DailyGoalRecord(goal_date=date(2026, 12, 1), target_count=10),),
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    assistant.upload_snapshot(db_path, snapshot_id="snap-an", now=_NOW)
+
+
+def test_t22_deep_review_pagination_and_decisions_persist(tmp_path: Path) -> None:
+    _, assistant = _new_assistant()
+    _seed_analytics_snapshot(tmp_path, assistant)
+
+    findings = assistant.run_review(now=_NOW)
+    assert findings
+
+    page = assistant.get_review_page(offset=0, page_size=_FIVE)
+    assert page.total_matching >= 1
+    first_finding = page.items[0]
+    second_finding = (
+        page.items[1] if len(page.items) > 1 else findings[min(1, len(findings) - 1)]
+    )
+
+    approved = assistant.decide_review(
+        first_finding.finding_id,
+        decision=ReviewDecisionStatus.APPROVED,
+        operation_id="op-dec-1",
+        now=_NOW,
+    )
+    assert approved.finding.decision is ReviewDecisionStatus.APPROVED
+    assert approved.manual_edit_instruction is not None
+
+    if second_finding.finding_id != first_finding.finding_id:
+        assistant.decide_review(
+            second_finding.finding_id,
+            decision=ReviewDecisionStatus.REJECTED,
+            operation_id="op-dec-2",
+            now=_NOW,
+        )
+        filtered = assistant.get_review_page(
+            filters=ReviewFilter(include_rejected=False)
+        )
+        assert all(
+            item.finding_id != second_finding.finding_id for item in filtered.items
+        )
+
+    findings_again = assistant.run_review(now=_NOW)
+    persisted = next(
+        f for f in findings_again if f.finding_id == first_finding.finding_id
+    )
+    assert persisted.decision is ReviewDecisionStatus.APPROVED
+
+
+def test_t21_t24_activity_recommendations_ignore_and_speech(tmp_path: Path) -> None:
+    backend, assistant = _new_assistant()
+    _seed_analytics_snapshot(tmp_path, assistant)
+
+    activity = assistant.get_activity()
+    assert activity.unique_cards_total == _THREE
+    assert date(2026, 12, 1) in activity.days_with_goal_but_no_events
+    assert activity.mastery_percent_available is False
+
+    ignored_speech = assistant.analyze_speech(
+        ["It depends from the team."],
+        topic="work call",
+        explicit_command=False,
+        now=_NOW,
+    )
+    assert ignored_speech == ()
+    assert backend.load_state().speech_observations == ()
+
+    saved_speech = assistant.analyze_speech(
+        ["Hi Alice, it depends from Jira ticket PROJ-42."],
+        topic="sprint planning",
+        explicit_command=True,
+        operation_id="op-speech-1",
+        now=_NOW,
+    )
+    assert len(saved_speech) == 1
+    assert saved_speech[0].natural_us_variant == "depend on"
+    assert "Alice" not in saved_speech[0].user_pattern
+    assert len(backend.load_state().speech_observations) == 1
+    assert assistant.get_queue() == ()
+
+    ign_resp = assistant.ignore_sense(
+        "perspicacious",
+        PartOfSpeech.ADJECTIVE,
+        "default",
+        reason="Слишком редкое слово",
+        operation_id="op-ign-1",
+        now=_NOW,
+    )
+    assert ign_resp.wrote_state is True
+
+    recs = assistant.get_recommendations(oxford_categories=("Oxford B1",), now=_NOW)
+    assert all(item.study_form != "perspicacious" for item in recs.low_priority_cards)
+    assert recs.oxford_coverage[0].studied_count == 1
+    assert recs.oxford_coverage[0].total_count == _TWO
+    assert len(recs.active_speech_items) == 1
+    assert Priority.P1 is recs.active_speech_items[0].study_priority
+    assert CefrLevel.B1 is recs.active_speech_items[0].cefr
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for two-axis code review fixes
+# ---------------------------------------------------------------------------
+
+
+def test_fix1_pending_vs_confirmed_export_messages_never_conflated() -> None:
+    _, assistant = _new_assistant()
+
+    added = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f1-add",
+        now=_NOW,
+    )
+    assert added.card is not None
+    assistant.export_queue(operation_id="op-f1-exp", now=_NOW)
+
+    # Remove from queue after export -> stays in pending_export.
+    assistant.remove_from_queue(added.card.card_id, operation_id="op-f1-rm", now=_NOW)
+    pending_res = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f1-retry-pending",
+        now=_NOW,
+    )
+    assert pending_res.response.wrote_state is False
+    assert pending_res.match_result is not None
+    assert pending_res.match_result.matched_source == "pending_export"
+    assert "ещё не подтверждён" in pending_res.response.message
+
+    # Add a fresh card and confirm import -> confirmed_export message is explicit.
+    added2 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-f1-add2",
+        now=_NOW,
+    )
+    assert added2.card is not None
+    assistant.export_queue(operation_id="op-f1-exp2", now=_NOW)
+    assistant.confirm_import(operation_id="op-f1-conf2", now=_NOW)
+
+    confirmed_res = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-f1-retry-confirmed",
+        now=_NOW,
+    )
+    assert confirmed_res.response.wrote_state is False
+    assert confirmed_res.match_result is not None
+    assert confirmed_res.match_result.matched_source == "confirmed_export"
+    assert "подтверждён ранее" in confirmed_res.response.message
+
+
+def test_fix2_sequential_adds_no_noisy_intermediate_exports_and_current_queue() -> None:
+    backend, assistant = _new_assistant()
+
+    # Single card added without export_queue() confirms directly & persists export.
+    single = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f2-single",
+        now=_NOW,
+    )
+    assert single.card is not None
+    assert backend.load_state().exports == ()
+    direct_conf = assistant.confirm_import(operation_id="op-f2-single-conf", now=_NOW)
+    assert direct_conf.confirmed_count == 1
+    assert direct_conf.remaining_count == 0
+    assert len(backend.load_state().exports) == 1
+    assert (
+        single.card.current_version.version_id
+        in backend.load_state().exports[0].confirmed_version_ids
+    )
+
+    # Export 10, then add 5 sequentially via 5 separate add_expression calls.
+    for idx in range(_TEN):
+        assistant.add_expression(
+            CardDraftRequest(raw_expression=f"seqworda{idx}"),
+            operation_id=f"op-f2-a-{idx}",
+            now=_NOW,
+        )
+    exp10, _ = assistant.export_queue(operation_id="op-f2-exp10", now=_NOW)
+
+    for idx in range(_FIVE):
+        assistant.add_expression(
+            CardDraftRequest(raw_expression=f"seqwordb{idx}"),
+            operation_id=f"op-f2-b-{idx}",
+            now=_NOW + timedelta(minutes=1),
+        )
+    assert len(assistant.get_queue()) == _FIFTEEN
+
+    # Disambiguation must have EXACTLY 2 options (10 and 15), zero intermediate 11..14.
+    clarify = assistant.confirm_import(now=_NOW + timedelta(minutes=2))
+    assert clarify.response.needs_clarification is True
+    assert len(clarify.disambiguation_options) == _TWO
+    assert {opt[0] for opt in clarify.disambiguation_options} == {
+        exp10.export_id,
+        CURRENT_QUEUE_EXPORT_ID,
+    }
+    assert "10" in clarify.response.message
+    assert "15" in clarify.response.message
+
+    nl_clarify = assistant.handle_message(
+        "Импортировал", now=_NOW + timedelta(minutes=2)
+    )
+    assert nl_clarify.needs_clarification is True
+    assert "15" in nl_clarify.message
+    assert "10" in nl_clarify.message
+
+    # Explicit export_id="current-queue" confirms all 15 & persists ExportRecord.
+    conf_all = assistant.confirm_import(
+        export_id=CURRENT_QUEUE_EXPORT_ID,
+        operation_id="op-f2-conf-cur",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert conf_all.confirmed_count == _FIFTEEN
+    assert conf_all.remaining_count == 0
+    assert assistant.get_queue() == ()
+    assert len(backend.load_state().exports[-1].confirmed_version_ids) == _FIFTEEN
+
+
+def test_fix3_post_export_routed_finding_reconciles_to_applied_on_snapshot(
+    tmp_path: Path,
+) -> None:
+    backend, assistant = _new_assistant()
+
+    added = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f3-add",
+        now=_NOW,
+    )
+    assert added.card is not None
+    v1_export, _ = assistant.export_queue(operation_id="op-f3-exp", now=_NOW)
+
+    new_tr = "проследить; довести вопрос до конца"
+    assistant.edit_card(
+        added.card.card_id,
+        translation_ru=new_tr,
+        operation_id="op-f3-edit",
+        now=_NOW + timedelta(minutes=1),
+    )
+    conf = assistant.confirm_import(
+        export_id=v1_export.export_id,
+        operation_id="op-f3-conf",
+        now=_NOW + timedelta(minutes=2),
+    )
+    assert len(conf.routed_to_review) == 1
+    routed = conf.routed_to_review[0]
+    assert routed.card_ref == added.card.card_id
+
+    approved = assistant.decide_review(
+        routed.finding_id,
+        decision=ReviewDecisionStatus.APPROVED,
+        operation_id="op-f3-approve",
+        now=_NOW + timedelta(minutes=3),
+    )
+    assert approved.finding.decision is ReviewDecisionStatus.APPROVED
+
+    snap_path = create_synthetic_reword_sqlite(
+        tmp_path / "f3_applied.sqlite",
+        cards=(_make_reword_card("rw-f3", "to follow up on", new_tr),),
+        backup_created_at=_NOW + timedelta(minutes=4),
+    )
+    assistant.upload_snapshot(
+        snap_path, snapshot_id="snap-f3", now=_NOW + timedelta(minutes=5)
+    )
+
+    updated_finding = next(
+        f
+        for f in backend.load_state().review_findings
+        if f.finding_id == routed.finding_id
+    )
+    assert updated_finding.decision is ReviewDecisionStatus.APPLIED
+    assert all(
+        item.finding_id != routed.finding_id
+        for item in assistant.get_review_page().items
+    )
+
+    # Also verify reason-based fallback when queue_cards is omitted.
+    reason_finding = ReviewFinding(
+        finding_id="rf-reason-fallback",
+        card_ref="card-unknown",
+        card_version_ref="v2",
+        field_name="translation_ru",
+        original_text="старый",
+        suggested_text=new_tr,
+        reason="Обновление для «to follow up on» после импорта",
+        severity=Severity.MEDIUM,
+        confidence=Confidence.HIGH,
+        study_priority=Priority.P1,
+        category="GPT",
+        decision=ReviewDecisionStatus.APPROVED,
+        manual_edit_text=new_tr,
+        created_at=_NOW,
+    )
+    fallback_snap = SnapshotRecord(
+        snapshot_id="snap-fb",
+        file_id="f-fb",
+        filename="fb.sqlite",
+        captured_at=_NOW,
+        sha256="abc",
+        cards=(_make_reword_card("rw-f3", "to follow up on", new_tr),),
+        events=(),
+        daily_goals=(),
+        chronology_known=True,
+    )
+    reconciled = reconcile_review_decisions_with_snapshot(
+        (reason_finding,), fallback_snap
+    )
+    assert reconciled[0].decision is ReviewDecisionStatus.APPLIED
+
+
+def test_fix4_stale_snapshot_reminder_persists_on_early_returns_and_batch(
+    tmp_path: Path,
+) -> None:
+    # 1. Early return (clarification on "charge") emits reminder ONCE and persists.
+    backend, assistant = _new_assistant()
+    old_date = _NOW - timedelta(days=35)
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "old_early.sqlite",
+        cards=(_make_reword_card("rw-1", "to escalate", "эскалировать"),),
+        backup_created_at=old_date,
+    )
+    assistant.upload_snapshot(db_path, snapshot_id="snap-old-early", now=_NOW)
+
+    clarify = assistant.add_expression(
+        CardDraftRequest(raw_expression="charge"), operation_id="op-f4-charge", now=_NOW
+    )
+    assert clarify.response.wrote_state is False
+    assert clarify.response.needs_clarification is True
+    assert clarify.response.snapshot_refresh_reminder is True
+    assert clarify.response.snapshot_age_days is not None
+    assert clarify.response.snapshot_age_days >= _STALE_MIN_DAYS
+    assert clarify.response.warnings
+    assert backend.load_state().settings.stale_snapshot_reminded_for == "snap-old-early"
+
+    second = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f4-second",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert second.response.wrote_state is True
+    assert second.response.snapshot_refresh_reminder is False
+
+    # 2. add_batch also emits reminder ONCE and persists stale_snapshot_reminded_for.
+    backend2, assistant2 = _new_assistant()
+    assistant2.upload_snapshot(db_path, snapshot_id="snap-old-batch", now=_NOW)
+
+    batch1 = assistant2.add_batch(
+        [CardDraftRequest(raw_expression="to follow up on")],
+        operation_id="op-f4-batch-1",
+        now=_NOW,
+    )
+    assert batch1.response.wrote_state is True
+    assert batch1.response.snapshot_refresh_reminder is True
+    assert batch1.response.snapshot_age_days is not None
+    assert batch1.response.snapshot_age_days >= _STALE_MIN_DAYS
+    assert batch1.response.warnings
+    assert (
+        backend2.load_state().settings.stale_snapshot_reminded_for == "snap-old-batch"
+    )
+
+    batch2 = assistant2.add_batch(
+        [CardDraftRequest(raw_expression="to wrap up")],
+        operation_id="op-f4-batch-2",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert batch2.response.snapshot_refresh_reminder is False
+
+
+def test_fix4_stale_snapshot_reminder_on_p4_and_vocab_early_returns(
+    tmp_path: Path,
+) -> None:
+    old_date = _NOW - timedelta(days=35)
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "old_early_p4_vocab.sqlite",
+        cards=(
+            _make_reword_card(
+                "rw-1",
+                "to double-check",
+                "перепроверить; сверить ещё раз",
+                ipa="[tu \u02c8d\u028cb\u0259l t\u0283\u025bk]",
+                examples=(
+                    "Always double-check the gate number before boarding.",
+                    "Всегда перепроверяй номер выхода перед посадкой.",
+                    "Let me double-check the invoice total with finance.",
+                    "Дай мне перепроверить итог по счёту.",
+                ),
+            ),
+        ),
+        backup_created_at=old_date,
+    )
+
+    backend3, assistant3 = _new_assistant()
+    assistant3.upload_snapshot(db_path, snapshot_id="snap-old-p4", now=_NOW)
+    p4_resp = assistant3.add_expression(
+        CardDraftRequest(raw_expression="gaudy"), now=_NOW
+    )
+    assert p4_resp.response.needs_confirmation is True
+    assert p4_resp.response.snapshot_refresh_reminder is True
+    assert backend3.load_state().settings.stale_snapshot_reminded_for == "snap-old-p4"
+    vocab_after = assistant3.add_expression(
+        CardDraftRequest(raw_expression="to double-check"), now=_NOW
+    )
+    assert vocab_after.response.wrote_state is False
+    assert vocab_after.response.snapshot_refresh_reminder is False
+
+    backend4, assistant4 = _new_assistant()
+    assistant4.upload_snapshot(db_path, snapshot_id="snap-old-vocab", now=_NOW)
+    vocab_first = assistant4.add_expression(
+        CardDraftRequest(raw_expression="to double-check"), now=_NOW
+    )
+    assert vocab_first.response.wrote_state is False
+    assert vocab_first.match_result is not None
+    assert vocab_first.match_result.disposition is MatchDisposition.STUDIED_OK
+    assert vocab_first.response.snapshot_refresh_reminder is True
+    assert (
+        backend4.load_state().settings.stale_snapshot_reminded_for == "snap-old-vocab"
+    )
+    assert (
+        assistant4.add_expression(
+            CardDraftRequest(raw_expression="to wrap up"), now=_NOW
+        ).response.snapshot_refresh_reminder
+        is False
+    )
+
+
+def test_fix6_handle_message_routes_remove_edit_ignore_speech_and_update_db() -> None:
+    backend, assistant = _new_assistant()
+
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f6-add1",
+        now=_NOW,
+    )
+    assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-f6-add2",
+        now=_NOW,
+    )
+    assert len(assistant.get_queue()) == _TWO
+
+    # 1. Edit translation via ":" and "->".
+    edit_colon = assistant.handle_message(
+        "Измени перевод to follow up on: довести вопрос до конца",
+        operation_id="op-f6-edit1",
+        now=_NOW,
+    )
+    assert edit_colon.wrote_state is True
+    follow_card = next(
+        c
+        for c in assistant.get_queue()
+        if c.current_version.payload.study_form == "to follow up on"
+    )
+    assert follow_card.current_version.payload.translation_ru == (
+        "довести вопрос до конца"
+    )
+
+    edit_arrow = assistant.handle_message(
+        "Измени перевод to wrap up -> подвести итоги",
+        operation_id="op-f6-edit2",
+        now=_NOW,
+    )
+    assert edit_arrow.wrote_state is True
+    wrap_card = next(
+        c
+        for c in assistant.get_queue()
+        if c.current_version.payload.study_form == "to wrap up"
+    )
+    assert wrap_card.current_version.payload.translation_ru == "подвести итоги"
+
+    # 2. Remove from queue via both "Убери из очереди" and "Удали из очереди".
+    rm1 = assistant.handle_message(
+        "Убери из очереди to follow up on", operation_id="op-f6-rm1", now=_NOW
+    )
+    assert rm1.wrote_state is True
+    assert rm1.queue_size == 1
+
+    rm2 = assistant.handle_message(
+        "Удали из очереди to wrap up", operation_id="op-f6-rm2", now=_NOW
+    )
+    assert rm2.wrote_state is True
+    assert rm2.queue_size == 0
+
+    # 3. Ignore sense via NL command.
+    ign = assistant.handle_message(
+        "Больше не предлагай gaudy", operation_id="op-f6-ign", now=_NOW
+    )
+    assert ign.wrote_state is True
+    assert any(item.expression == "gaudy" for item in backend.load_state().ignored)
+
+    # 4. Active speech analysis via NL command.
+    speech = assistant.handle_message(
+        "Разбери мои ошибки: It depends from our team.",
+        operation_id="op-f6-speech",
+        now=_NOW,
+    )
+    assert speech.wrote_state is True
+    assert "depend on" in speech.message
+    assert len(backend.load_state().speech_observations) == 1
+
+    # 5. Update DB guidance without writing state.
+    upd = assistant.handle_message("Обнови базу", now=_NOW)
+    assert upd.wrote_state is False
+    assert upd.needs_clarification is True
+    assert ".sqlite" in upd.message

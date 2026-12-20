@@ -1,0 +1,600 @@
+{
+  "schema_version": "1.0.0",
+  "spreadsheet_name": "ReWord Database",
+  "workspace_folder": "ReWord",
+  "csv_contract": {
+    "filename": "ReWord.csv",
+    "encoding": "utf-8",
+    "header": false,
+    "delimiter": ";",
+    "quotechar": "\"",
+    "quoting": "ALL",
+    "lineterminator": "\n",
+    "fields_count": 7,
+    "fields": [
+      {
+        "index": 1,
+        "name": "study_form",
+        "required": true,
+        "description": "Английская учебная форма (американский вариант, ровно одно значение; с артиклем, предлогом, местом дополнения или произносимым грамматическим шаблоном)."
+      },
+      {
+        "index": 2,
+        "name": "ipa_us",
+        "required": true,
+        "description": "Американская транскрипция IPA в квадратных скобках (для грамматического шаблона — только произносимая часть)."
+      },
+      {
+        "index": 3,
+        "name": "translation_ru",
+        "required": true,
+        "description": "Краткий русский перевод одного выбранного значения (1 естественный эквивалент или до 3 близких, при необходимости короткое уточнение)."
+      },
+      {
+        "index": 4,
+        "name": "example_1_en",
+        "required": true,
+        "description": "Первый пример на американском английском: короткая разговорная фраза уровня A2–B1 в том же значении."
+      },
+      {
+        "index": 5,
+        "name": "example_1_ru",
+        "required": true,
+        "description": "Перевод первого примера на русский язык, передающий смысл фразы."
+      },
+      {
+        "index": 6,
+        "name": "example_2_en",
+        "required": true,
+        "description": "Второй пример на американском английском: ситуация уровня B1–B2 из работы, поездок или повседневной жизни, по возможности со знакомой лексикой."
+      },
+      {
+        "index": 7,
+        "name": "example_2_ru",
+        "required": true,
+        "description": "Перевод второго примера на русский язык, передающий смысл фразы."
+      }
+    ]
+  },
+  "retention_policy": {
+    "cards_and_versions": "indefinite",
+    "study_statistics": "indefinite",
+    "import_history": "indefinite",
+    "review_decisions": "indefinite",
+    "backup_dir": "backup",
+    "archive_dir": "archive",
+    "target_verified_backups": 3,
+    "backup_rotation_rules": {
+      "verify_new_backup_integrity_first": true,
+      "require_successful_processing_before_prompt": true,
+      "require_explicit_user_confirmation_for_trash": true,
+      "keep_all_on_refusal_error_or_unclear_chronology": true,
+      "never_delete_user_source_file": true
+    }
+  },
+  "sheets": [
+    {
+      "name": "Cards",
+      "description": "Карточки GPT, учебные формы, редакции, состояние очереди, счётчик осознанных запросов, дополнительные вне-CSV метаданные и альтернативные примеры.",
+      "primary_key": "card_id",
+      "columns": [
+        {
+          "name": "card_id",
+          "type": "string",
+          "required": true,
+          "description": "Уникальный стабильный идентификатор учебной единицы (UUID или канонический ключ)."
+        },
+        {
+          "name": "study_form",
+          "type": "string",
+          "required": true,
+          "description": "Английская учебная форма (поле 1 CSV)."
+        },
+        {
+          "name": "pos",
+          "type": "string",
+          "required": true,
+          "description": "Часть речи или тип конструкции (verb, phrasal_verb, irregular_verb, noun_countable, noun_uncountable, idiom, grammar_template, adjective, adverb, other)."
+        },
+        {
+          "name": "sense_key",
+          "type": "string",
+          "required": true,
+          "description": "Нормализованный идентификатор конкретного значения для различения омонимов и многозначности."
+        },
+        {
+          "name": "ipa_us",
+          "type": "string",
+          "required": true,
+          "description": "Американская транскрипция IPA в квадратных скобках (поле 2 CSV)."
+        },
+        {
+          "name": "translation_ru",
+          "type": "string",
+          "required": true,
+          "description": "Краткий русский перевод выбранного значения (поле 3 CSV)."
+        },
+        {
+          "name": "example_1_en",
+          "type": "string",
+          "required": true,
+          "description": "Первый пример EN (поле 4 CSV)."
+        },
+        {
+          "name": "example_1_ru",
+          "type": "string",
+          "required": true,
+          "description": "Перевод первого примера RU (поле 5 CSV)."
+        },
+        {
+          "name": "example_2_en",
+          "type": "string",
+          "required": true,
+          "description": "Второй пример EN (поле 6 CSV)."
+        },
+        {
+          "name": "example_2_ru",
+          "type": "string",
+          "required": true,
+          "description": "Перевод второго примера RU (поле 7 CSV)."
+        },
+        {
+          "name": "priority",
+          "type": "string",
+          "required": true,
+          "description": "Приоритет изучения: P1, P2, P3 или P4."
+        },
+        {
+          "name": "cefr_approx",
+          "type": "string",
+          "required": true,
+          "description": "Примерный уровень CEFR (A1–C2), хранится вне CSV."
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": true,
+          "description": "Состояние карточки: queued, pending_p4_confirmation, pending_disambiguation, exported, imported, moved_to_review, removed."
+        },
+        {
+          "name": "current_revision",
+          "type": "integer",
+          "required": true,
+          "description": "Номер текущей редакции карточки (начиная с 1)."
+        },
+        {
+          "name": "request_count",
+          "type": "integer",
+          "required": true,
+          "description": "Число осознанных запросов пользователя (повторная доставка по тому же operation_id счётчик не увеличивает)."
+        },
+        {
+          "name": "uk_variant",
+          "type": "string",
+          "required": false,
+          "description": "Британский вариант написания при объединении орфографических дублей (например, colour при основном color)."
+        },
+        {
+          "name": "context_topic",
+          "type": "string",
+          "required": false,
+          "description": "Обезличенная тема встречи или ситуации, где встретилось выражение."
+        },
+        {
+          "name": "context_snippet_anon",
+          "type": "string",
+          "required": false,
+          "description": "Обезличенный фрагмент контекста встречи без имён, идентификаторов, названий рабочих систем и полной переписки."
+        },
+        {
+          "name": "alt_examples_json",
+          "type": "string",
+          "required": false,
+          "description": "JSON-массив альтернативных примеров и контекстов из параллельных чатов или повторных запросов."
+        },
+        {
+          "name": "notes_meta_json",
+          "type": "string",
+          "required": false,
+          "description": "JSON со сведениями вне CSV: частотность, обоснование приоритета, объяснение смысла, грамматическое правило, синонимы, антонимы, типичные ошибки."
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время создания записи в формате ISO 8601 UTC."
+        },
+        {
+          "name": "updated_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время последнего изменения записи в формате ISO 8601 UTC."
+        }
+      ]
+    },
+    {
+      "name": "Vocabulary",
+      "description": "Индекс последнего принятого снимка ReWord: карточки словаря, их категории (для исключения двойного счёта) и подтверждённые сведения об активности.",
+      "primary_key": "vocab_id",
+      "columns": [
+        {
+          "name": "vocab_id",
+          "type": "string",
+          "required": true,
+          "description": "Уникальный идентификатор строки индекса снимка."
+        },
+        {
+          "name": "snapshot_id",
+          "type": "string",
+          "required": true,
+          "description": "Идентификатор принятого снимка SQLite, которому соответствует строка."
+        },
+        {
+          "name": "reword_card_id",
+          "type": "string",
+          "required": true,
+          "description": "Идентификатор карточки в базе ReWord."
+        },
+        {
+          "name": "study_form",
+          "type": "string",
+          "required": true,
+          "description": "Выражение карточки в ReWord."
+        },
+        {
+          "name": "translation_ru",
+          "type": "string",
+          "required": true,
+          "description": "Перевод карточки в ReWord."
+        },
+        {
+          "name": "ipa_us",
+          "type": "string",
+          "required": false,
+          "description": "Транскрипция карточки в ReWord."
+        },
+        {
+          "name": "examples_json",
+          "type": "string",
+          "required": false,
+          "description": "JSON с примерами и переводами из карточки ReWord."
+        },
+        {
+          "name": "categories_json",
+          "type": "string",
+          "required": true,
+          "description": "JSON-массив категорий ReWord для этой карточки; множественные категории не дублируют карточку в индексе."
+        },
+        {
+          "name": "origin_type",
+          "type": "string",
+          "required": true,
+          "description": "Тип карточки: user_custom, gpt_imported, builtin_with_history, builtin_no_history."
+        },
+        {
+          "name": "has_history",
+          "type": "boolean",
+          "required": true,
+          "description": "Есть ли подтверждённые события обучения в журнале ReWord."
+        },
+        {
+          "name": "event_count",
+          "type": "integer",
+          "required": true,
+          "description": "Количество событий в журнале ReWord (показатель активности, не уровень знания)."
+        },
+        {
+          "name": "last_event_at",
+          "type": "string",
+          "required": false,
+          "description": "Дата последнего события обучения в журнале (ISO 8601); сама по себе не датирует снимок."
+        },
+        {
+          "name": "raw_flags_json",
+          "type": "string",
+          "required": false,
+          "description": "JSON с сырыми полями/флагами/интервалами ReWord; до проверки семантики не трактуются как рейтинг ошибок или процент освоения."
+        },
+        {
+          "name": "in_active_snapshot",
+          "type": "boolean",
+          "required": true,
+          "description": "Присутствует ли карточка в актуальном принятом снимке."
+        }
+      ]
+    },
+    {
+      "name": "Exports",
+      "description": "Состав каждой выгрузки CSV с фиксацией версий карточек и статуса подтверждения импорта.",
+      "primary_key": "export_item_id",
+      "columns": [
+        {
+          "name": "export_item_id",
+          "type": "string",
+          "required": true,
+          "description": "Уникальный идентификатор элемента выгрузки."
+        },
+        {
+          "name": "export_id",
+          "type": "string",
+          "required": true,
+          "description": "Идентификатор конкретной выгрузки (копии CSV)."
+        },
+        {
+          "name": "export_seq",
+          "type": "integer",
+          "required": true,
+          "description": "Порядковый номер выгрузки для различения версий при неоднозначном подтверждении."
+        },
+        {
+          "name": "card_id",
+          "type": "string",
+          "required": true,
+          "description": "Ссылка на карточку в листе Cards."
+        },
+        {
+          "name": "card_revision",
+          "type": "integer",
+          "required": true,
+          "description": "Номер редакции карточки на момент этой выгрузки."
+        },
+        {
+          "name": "exported_row_json",
+          "type": "string",
+          "required": true,
+          "description": "JSON с точным содержанием 7 полей CSV на момент выдачи для сравнения и сверки."
+        },
+        {
+          "name": "export_kind",
+          "type": "string",
+          "required": true,
+          "description": "Тип выгрузки: primary_csv или emergency_csv."
+        },
+        {
+          "name": "confirmation_status",
+          "type": "string",
+          "required": true,
+          "description": "Статус элемента: pending, confirmed, skipped, superseded_to_review, reconciled_by_snapshot."
+        },
+        {
+          "name": "confirmed_at",
+          "type": "string",
+          "required": false,
+          "description": "Дата и время подтверждения импорта в формате ISO 8601 UTC."
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время формирования выгрузки в формате ISO 8601 UTC."
+        }
+      ]
+    },
+    {
+      "name": "History",
+      "description": "Журнал значимых операций и их идентификаторов для идемпотентности при сбоях, аудита и отмены действий до импорта.",
+      "primary_key": "operation_id",
+      "columns": [
+        {
+          "name": "operation_id",
+          "type": "string",
+          "required": true,
+          "description": "Идемпотентный идентификатор операции (исключает дублирование и повторный рост счётчика при сбое доставки ответа)."
+        },
+        {
+          "name": "action_type",
+          "type": "string",
+          "required": true,
+          "description": "Тип действия: setup, add_card, repeat_request, confirm_p4, edit_card, remove_from_queue, export_csv, rebuild_csv, confirm_import, partial_import, undo, snapshot_ingest, snapshot_reconcile, review_decision, ignore_sense, active_speech_note."
+        },
+        {
+          "name": "target_type",
+          "type": "string",
+          "required": true,
+          "description": "Тип затронутого объекта: card, export, snapshot, review_item, ignored_item, setting, workspace."
+        },
+        {
+          "name": "target_id",
+          "type": "string",
+          "required": true,
+          "description": "Идентификатор затронутого объекта."
+        },
+        {
+          "name": "source_client",
+          "type": "string",
+          "required": true,
+          "description": "Клиент-инициатор: chatgpt-ios, chatgpt-web, engl-project, codex-desktop."
+        },
+        {
+          "name": "before_json",
+          "type": "string",
+          "required": false,
+          "description": "JSON состояния объекта до выполнения операции."
+        },
+        {
+          "name": "after_json",
+          "type": "string",
+          "required": false,
+          "description": "JSON состояния объекта после выполнения операции."
+        },
+        {
+          "name": "reverted_by_op_id",
+          "type": "string",
+          "required": false,
+          "description": "Идентификатор операции отмены, если это действие было отменено."
+        },
+        {
+          "name": "status",
+          "type": "string",
+          "required": true,
+          "description": "Статус выполнения: committed, csv_stale, failed, reverted."
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время операции в формате ISO 8601 UTC."
+        }
+      ]
+    },
+    {
+      "name": "Review",
+      "description": "Замечания ревизии к конкретным версиям карточек, решения пользователя, отложенные ручные правки и отдельно маркированные наблюдения об активной речи.",
+      "primary_key": "review_id",
+      "columns": [
+        {
+          "name": "review_id",
+          "type": "string",
+          "required": true,
+          "description": "Уникальный идентификатор записи ревизии или наблюдения активной речи."
+        },
+        {
+          "name": "entry_kind",
+          "type": "string",
+          "required": true,
+          "description": "Тип записи: card_issue, pending_manual_edit, active_speech_observation (строго отделена от журнала ReWord)."
+        },
+        {
+          "name": "card_ref_id",
+          "type": "string",
+          "required": false,
+          "description": "Ссылка на card_id или reword_card_id (пусто для общих наблюдений активной речи)."
+        },
+        {
+          "name": "card_version_ref",
+          "type": "string",
+          "required": false,
+          "description": "Номер редакции или контрольный слепок версии карточки, к которой относится замечание."
+        },
+        {
+          "name": "field_name",
+          "type": "string",
+          "required": false,
+          "description": "Проверяемое поле: study_form, ipa_us, translation_ru, example_1, example_2, sense, duplicate, utility, active_speech."
+        },
+        {
+          "name": "severity",
+          "type": "string",
+          "required": false,
+          "description": "Важность замечания: critical, high, medium, low."
+        },
+        {
+          "name": "confidence",
+          "type": "string",
+          "required": false,
+          "description": "Уверенность помощника в замечании: high, medium, low (показывается отдельно от важности и приоритета)."
+        },
+        {
+          "name": "study_priority",
+          "type": "string",
+          "required": false,
+          "description": "Приоритет изучения выражения P1–P4 (хранится и отображается отдельно от severity и confidence)."
+        },
+        {
+          "name": "original_text",
+          "type": "string",
+          "required": false,
+          "description": "Исходная формулировка в карточке или обезличенная реплика пользователя при разборе активной речи."
+        },
+        {
+          "name": "suggested_text",
+          "type": "string",
+          "required": true,
+          "description": "Предлагаемое исправление или естественный американский вариант фразы."
+        },
+        {
+          "name": "reason",
+          "type": "string",
+          "required": true,
+          "description": "Краткое обоснование проблемы, правила или наблюдаемой трудности."
+        },
+        {
+          "name": "decision",
+          "type": "string",
+          "required": true,
+          "description": "Решение пользователя: pending, approved, rejected, applied_in_reword, reset."
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время создания записи в формате ISO 8601 UTC."
+        },
+        {
+          "name": "updated_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время последнего изменения решения в формате ISO 8601 UTC."
+        }
+      ]
+    },
+    {
+      "name": "Ignored",
+      "description": "Конкретные значения выражений, исключённые пользователем командой «больше не предлагай».",
+      "primary_key": "ignore_id",
+      "columns": [
+        {
+          "name": "ignore_id",
+          "type": "string",
+          "required": true,
+          "description": "Уникальный идентификатор исключения."
+        },
+        {
+          "name": "study_form",
+          "type": "string",
+          "required": true,
+          "description": "Выражение в учебной форме."
+        },
+        {
+          "name": "pos",
+          "type": "string",
+          "required": true,
+          "description": "Часть речи или тип конструкции."
+        },
+        {
+          "name": "sense_key",
+          "type": "string",
+          "required": true,
+          "description": "Конкретное исключённое значение (не блокирует другие значения того же выражения)."
+        },
+        {
+          "name": "reason",
+          "type": "string",
+          "required": false,
+          "description": "Пояснение причины исключения, если указано пользователем."
+        },
+        {
+          "name": "created_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время исключения в формате ISO 8601 UTC."
+        }
+      ]
+    },
+    {
+      "name": "Settings",
+      "description": "Идентификаторы ресурсов рабочей области, параметры проверки снимков, состояние актуальности CSV и ротации бэкапов.",
+      "primary_key": "setting_key",
+      "columns": [
+        {
+          "name": "setting_key",
+          "type": "string",
+          "required": true,
+          "description": "Ключ параметра (workspace_folder_id, spreadsheet_id, csv_file_id, csv_permanent_url, backup_folder_id, archive_folder_id, owner_account, last_snapshot_id, last_snapshot_at, snapshot_30d_reminded_for, csv_sync_state, csv_hash, verified_backups_json, reword_flags_verified)."
+        },
+        {
+          "name": "setting_value",
+          "type": "string",
+          "required": true,
+          "description": "Сериализованное значение параметра."
+        },
+        {
+          "name": "updated_at",
+          "type": "string",
+          "required": true,
+          "description": "Дата и время обновления параметра в формате ISO 8601 UTC."
+        }
+      ]
+    }
+  ]
+}

@@ -13,6 +13,7 @@
 *.csv
 !tests/fixtures/ReWord-Pilot.csv
 !tests/fixtures/ReWord-Merge-Test.csv
+!plugin/examples/synthetic-pilot.csv
 *.xlsx
 *.zip
 ReWord-*.html
