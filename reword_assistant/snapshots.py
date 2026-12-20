@@ -947,30 +947,6 @@ def _normalize_text(text: str) -> str:
     return " ".join(text.strip().lower().split())
 
 
-def _translation_tokens(text: str) -> frozenset[str]:
-    return frozenset(
-        _normalize_text(token)
-        for part in text.split(";")
-        for token in part.split(",")
-        if _normalize_text(token)
-    )
-
-
-def _translations_compatible(left: str, right: str) -> bool:
-    if _normalize_text(left) == _normalize_text(right):
-        return True
-    left_tokens = _translation_tokens(left)
-    right_tokens = _translation_tokens(right)
-    return bool(left_tokens) and left_tokens == right_tokens
-
-
-def _payloads_equal(left: CardPayload, right: CardPayload) -> bool:
-    return all(
-        _normalize_text(a) == _normalize_text(b)
-        for a, b in zip(left.to_row(), right.to_row(), strict=True)
-    )
-
-
 def _payload_differences(left: CardPayload, right: CardPayload) -> tuple[str, ...]:
     diffs: list[str] = []
     for field_name, left_val, right_val in zip(
@@ -1018,20 +994,10 @@ def _build_exported_versions_map(
 def _find_old_version_match(
     earlier_versions: Sequence[tuple[str, CardPayload]],
     candidates: Sequence[ReWordCard],
-    current_payload: CardPayload,
-    *,
-    exact_only: bool,
 ) -> tuple[str, CardPayload, ReWordCard] | None:
     for version_id, old_payload in earlier_versions:
         for snap_card in candidates:
-            if exact_only:
-                if _payloads_equal(
-                    old_payload, snap_card.payload
-                ) and not _payloads_equal(current_payload, snap_card.payload):
-                    return version_id, old_payload, snap_card
-            elif _translations_compatible(
-                snap_card.payload.translation_ru, old_payload.translation_ru
-            ):
+            if not _payload_differences(old_payload, snap_card.payload):
                 return version_id, old_payload, snap_card
     return None
 
@@ -1101,33 +1067,17 @@ def _reconcile_single_queued_card(
         return card, None, None, (), ()
 
     current_payload = card.current_version.payload
-    exact_old = _find_old_version_match(
-        earlier_exported, candidates, current_payload, exact_only=True
+    candidate_diffs = tuple(
+        (snap_card, _payload_differences(current_payload, snap_card.payload))
+        for snap_card in candidates
     )
-    if exact_old is not None:
-        old_vid, old_payload, snap_card = exact_old
-        findings = _build_review_findings_for_old_version(
-            card, old_payload, old_vid, snap_card, now=now
-        )
-        updated = replace(card, state=CardQueueState.IMPORTED, updated_at=now)
-        return updated, None, (card.card_id, old_vid), (), findings
-
-    current_matches = [
-        sc
-        for sc in candidates
-        if _translations_compatible(
-            sc.payload.translation_ru, current_payload.translation_ru
-        )
-    ]
-    if current_matches:
+    if any(not diffs for _, diffs in candidate_diffs):
         updated = replace(card, state=CardQueueState.IMPORTED, updated_at=now)
         return updated, card.card_id, None, (), ()
 
-    compat_old = _find_old_version_match(
-        earlier_exported, candidates, current_payload, exact_only=False
-    )
-    if compat_old is not None:
-        old_vid, old_payload, snap_card = compat_old
+    exact_old = _find_old_version_match(earlier_exported, candidates)
+    if exact_old is not None:
+        old_vid, old_payload, snap_card = exact_old
         findings = _build_review_findings_for_old_version(
             card, old_payload, old_vid, snap_card, now=now
         )
@@ -1140,9 +1090,9 @@ def _reconcile_single_queued_card(
             study_form=current_payload.study_form,
             queued_version_id=card.current_version.version_id,
             reword_id=snap_card.reword_id,
-            differences=_payload_differences(current_payload, snap_card.payload),
+            differences=diffs,
         )
-        for snap_card in candidates
+        for snap_card, diffs in candidate_diffs
     )
     return card, None, None, conflicts, ()
 

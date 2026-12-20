@@ -15,6 +15,7 @@ from reword_assistant.linguistics import (
     SenseOption,
     SourceDocument,
     SourceExtractionResult,
+    SuppliedCardDraft,
     canonicalize_unit_key,
     extract_from_dialogue,
     extract_from_source,
@@ -169,7 +170,30 @@ def test_sanitize_encounter_context_returns_clean_context() -> None:
     assert "John" not in ctx.phrase
     assert "Slack" not in ctx.phrase
     assert "put off" in ctx.phrase.lower()
-    assert ctx.chat_id == "chat-ios-1"
+    assert not ctx.chat_id
+
+
+def test_f12_sanitize_context_strips_standalone_first_and_mid_sentence_names() -> None:
+    raw = "Alice will pick Bob up at seven."
+    cleaned = sanitize_context_text(raw)
+    assert "Alice" not in cleaned
+    assert "Bob" not in cleaned
+    assert "pick" in cleaned.lower()
+
+    possessive = "Alice's flight arrives with Harrison at Terminal 2 on Monday."
+    cleaned_pos = sanitize_context_text(possessive)
+    assert "Alice" not in cleaned_pos
+    assert "Harrison" not in cleaned_pos
+    assert "Terminal" in cleaned_pos
+    assert "Monday" in cleaned_pos
+
+    contractions = "I'll call on Friday about ReWord API and CSV."
+    cleaned_ctrl = sanitize_context_text(contractions)
+    assert "I'll" in cleaned_ctrl
+    assert "Friday" in cleaned_ctrl
+    assert "ReWord" in cleaned_ctrl
+    assert "API" in cleaned_ctrl
+    assert "CSV" in cleaned_ctrl
 
 
 # ---------------------------------------------------------------------------
@@ -453,15 +477,146 @@ def test_uk_spelling_normalized_to_us_with_british_variant_saved() -> None:
     assert res.metadata.linguistics.british_variant == "colour"
 
 
-def test_synthetic_fallback_supports_batch_preparation() -> None:
-    synthetic_words = [f"syntheticterm{i}" for i in range(25)]
-    for word in synthetic_words:
-        res = prepare_study_card(
-            CardDraftRequest(raw_expression=word, part_of_speech=PartOfSpeech.NOUN)
-        )
+def test_f6_to_follow_up_on_and_work_lexicon_produce_real_cards() -> None:
+    follow_up = prepare_study_card(CardDraftRequest(raw_expression="to follow up on"))
+    assert follow_up.status == PreparationStatus.READY
+    assert follow_up.payload is not None
+    assert follow_up.payload.study_form == "to follow up on"
+    assert follow_up.payload.ipa == "[tu \u02c8f\u0251lo\u028a \u028cp \u0251n]"
+    assert follow_up.payload.ipa != "[to follow up on]"
+    assert "значение" not in follow_up.payload.translation_ru.lower()
+    assert "We often use" not in follow_up.payload.example1_en
+    assert not validate_card_payload(follow_up.payload)
+
+    for expr in (
+        "to walk someone through something",
+        "to push back a meeting",
+        "to wrap up",
+        "to call off",
+        "to align on",
+        "to escalate",
+        "to flag an issue",
+        "to circle back",
+        "to take",
+    ):
+        res = prepare_study_card(CardDraftRequest(raw_expression=expr))
         assert res.status == PreparationStatus.READY
         assert res.payload is not None
         assert not validate_card_payload(res.payload)
+
+    for archaic in ("forsooth", "whence", "methinks"):
+        pending = prepare_study_card(CardDraftRequest(raw_expression=archaic))
+        assert pending.status == PreparationStatus.NEEDS_P4_CONFIRMATION
+        confirmed = prepare_study_card(
+            CardDraftRequest(raw_expression=archaic, confirm_p4=True)
+        )
+        assert confirmed.status == PreparationStatus.READY
+        assert confirmed.payload is not None
+        assert not validate_card_payload(confirmed.payload)
+
+
+def test_f6_unknown_expression_without_supplied_card_fails_cleanly() -> None:
+    res = prepare_study_card(
+        CardDraftRequest(
+            raw_expression="syntheticunknownterm", part_of_speech=PartOfSpeech.NOUN
+        )
+    )
+    assert res.status == PreparationStatus.FAILED
+    assert res.payload is None
+    assert "Нет готового учебного материала" in res.error_reason
+    assert "syntheticunknownterm" in res.error_reason
+
+
+def test_f6_supplied_card_validates_normalizes_and_gates_p4() -> None:
+    supplied_payload = CardPayload(
+        study_form="colour scheme",
+        ipa="[\u02c8k\u028cl\u0259r skim]",
+        translation_ru="цветовая схема",
+        example1_en="We picked a clean color scheme.",
+        example1_ru="Мы выбрали чистую цветовую схему.",
+        example2_en="The designer updated the layout for the app.",
+        example2_ru="Дизайнер обновил макет для приложения.",
+    )
+    supplied_ling = CardLinguistics(
+        priority=Priority.P2,
+        cefr=CefrLevel.B1,
+        part_of_speech=PartOfSpeech.NOUN,
+        sense_key="color_scheme",
+        sense_gloss="набор сочетающихся цветов",
+    )
+    res = prepare_study_card(
+        CardDraftRequest(
+            raw_expression="colour scheme",
+            context=EncounterContext(
+                topic="Design sync",
+                phrase="Alice will pick Bob up before reviewing the scheme.",
+                chat_id="raw-chat-secret",
+            ),
+            supplied_card=SuppliedCardDraft(
+                payload=supplied_payload, linguistics=supplied_ling
+            ),
+        ),
+        known_vocabulary=("deadline",),
+    )
+    assert res.status == PreparationStatus.READY
+    assert res.payload is not None
+    assert res.metadata is not None
+    assert res.payload.study_form == "color scheme"
+    assert res.metadata.linguistics.british_variant == "colour scheme"
+    assert "deadline" in res.payload.example2_en.lower()
+    assert res.metadata.context is not None
+    assert not res.metadata.context.chat_id
+    assert "Alice" not in res.metadata.context.phrase
+    assert "Bob" not in res.metadata.context.phrase
+
+    p4_supplied = SuppliedCardDraft(
+        payload=CardPayload(
+            study_form="quincunx",
+            ipa="[\u02c8kw\u026a\u014bk\u028c\u014bks]",
+            translation_ru="расположение по пяти точкам",
+            example1_en="The orchard trees stand in a quincunx.",
+            example1_ru="Деревья в саду посажены по пяти точкам.",
+            example2_en="Old garden plans sometimes used a quincunx pattern.",
+            example2_ru="\u0412 старых планах садов иногда использовали такую схему.",
+        ),
+        linguistics=CardLinguistics(
+            priority=Priority.P4,
+            cefr=CefrLevel.C2,
+            part_of_speech=PartOfSpeech.NOUN,
+            sense_key="quincunx_pattern",
+            sense_gloss="редкий геометрический термин",
+        ),
+    )
+    pending = prepare_study_card(
+        CardDraftRequest(raw_expression="quincunx", supplied_card=p4_supplied)
+    )
+    assert pending.status == PreparationStatus.NEEDS_P4_CONFIRMATION
+
+    confirmed = prepare_study_card(
+        CardDraftRequest(
+            raw_expression="quincunx", confirm_p4=True, supplied_card=p4_supplied
+        )
+    )
+    assert confirmed.status == PreparationStatus.READY
+    assert confirmed.payload is not None
+
+    bad_supplied = SuppliedCardDraft(
+        payload=CardPayload(
+            study_form="to follow up on",
+            ipa="[to follow up on]",
+            translation_ru="значение «to follow up on»",
+            example1_en="We often use to follow up on in daily speech.",
+            example1_ru="Мы часто используем это в речи.",
+            example2_en="Try to apply it at work.",
+            example2_ru="Попробуй применить на работе.",
+        ),
+        linguistics=supplied_ling,
+    )
+    rejected = prepare_study_card(
+        CardDraftRequest(raw_expression="to follow up on", supplied_card=bad_supplied)
+    )
+    assert rejected.status == PreparationStatus.FAILED
+    assert rejected.error_reason
 
 
 def test_empty_expression_fails_cleanly() -> None:

@@ -4,20 +4,20 @@ import hashlib
 import re
 import sys
 import zipfile
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Self
 
 from reword_assistant.csv_codec import CsvFormatError, parse_cards
-from reword_assistant.models import CardQueueState, CsvSyncState
+from reword_assistant.json_codec import JsonSyntaxError, parse_json
 from reword_assistant.storage import SHEET_NAMES
+from reword_assistant.upgrade_check import (
+    UpgradeCheckResult,
+    verify_upgrade_preserves_workspace,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-    from datetime import datetime
-
-    from reword_assistant.models import QueueCard
-    from reword_assistant.storage import InMemoryDriveBackend, WorkspaceState
 
 FIXED_ZIP_TIMESTAMP: tuple[int, int, int, int, int, int] = (2026, 12, 20, 0, 0, 0)
 
@@ -89,17 +89,6 @@ _LOCAL_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)\b")
 _ALLOWED_EMAIL_DOMAINS: frozenset[str] = frozenset({"example.com", "example.org"})
 
-_HEX_DIGITS = 4
-_CONTROL_CHAR_LIMIT = 0x20
-_SURROGATE_HIGH_START = 0xD800
-_SURROGATE_HIGH_END = 0xDBFF
-_SURROGATE_LOW_START = 0xDC00
-_SURROGATE_LOW_END = 0xDFFF
-
-type JsonValue = (
-    dict[str, JsonValue] | list[JsonValue] | str | int | float | bool | None
-)
-
 
 class PackageValidationError(ValueError):
     """Raised when building or validating a plugin ZIP fails."""
@@ -132,212 +121,6 @@ class PackageBuildReport:
     sha256: str
     entries: tuple[str, ...]
     verification: PackageVerification
-
-
-@dataclass(frozen=True, slots=True)
-class UpgradeCheckResult:
-    """Result of T25 upgrade and reconnect preservation verification."""
-
-    preserved_ids: bool
-    preserved_csv_link: bool
-    preserved_queue: bool
-    preserved_revisions: bool
-    preserved_history: bool
-    preserved_review_decisions: bool
-    preserved_ignored: bool
-    duplicate_entries_found: bool
-    csv_matches_queue: bool
-    details: tuple[str, ...]
-
-    @property
-    def ok(self) -> bool:
-        return (
-            self.preserved_ids
-            and self.preserved_csv_link
-            and self.preserved_queue
-            and self.preserved_revisions
-            and self.preserved_history
-            and self.preserved_review_decisions
-            and self.preserved_ignored
-            and not self.duplicate_entries_found
-            and self.csv_matches_queue
-        )
-
-
-class _JsonSyntaxError(ValueError):
-    """Internal error raised on malformed JSON input."""
-
-    @classmethod
-    def at(cls, pos: int, reason: str) -> Self:
-        return cls(f"Invalid JSON at position {pos}: {reason}")
-
-
-class _JsonParser:
-    """Strict RFC 8259 JSON parser returning statically typed JsonValue."""
-
-    def __init__(self, text: str) -> None:
-        self._text = text
-        self._length = len(text)
-        self._pos = 0
-
-    def parse(self) -> JsonValue:
-        self._skip_ws()
-        value = self._parse_value()
-        self._skip_ws()
-        if self._pos != self._length:
-            raise _JsonSyntaxError.at(self._pos, "trailing content")
-        return value
-
-    def _skip_ws(self) -> None:
-        while self._pos < self._length and self._text[self._pos] in " \t\r\n":
-            self._pos += 1
-
-    def _peek(self) -> str:
-        if self._pos >= self._length:
-            raise _JsonSyntaxError.at(self._pos, "unexpected end of input")
-        return self._text[self._pos]
-
-    def _parse_value(self) -> JsonValue:
-        ch = self._peek()
-        if ch == "{":
-            return self._parse_object()
-        if ch == "[":
-            return self._parse_array()
-        if ch == '"':
-            return self._parse_string()
-        if ch in {"t", "f", "n"}:
-            return self._parse_literal()
-        if ch == "-" or ch.isdigit():
-            return self._parse_number()
-        raise _JsonSyntaxError.at(self._pos, f"unexpected character {ch!r}")
-
-    def _parse_literal(self) -> bool | None:
-        for literal, value in (("true", True), ("false", False), ("null", None)):
-            if self._text.startswith(literal, self._pos):
-                self._pos += len(literal)
-                return value
-        raise _JsonSyntaxError.at(self._pos, "invalid literal")
-
-    def _parse_object(self) -> dict[str, JsonValue]:
-        self._pos += 1
-        self._skip_ws()
-        result: dict[str, JsonValue] = {}
-        if self._peek() == "}":
-            self._pos += 1
-            return result
-        while True:
-            self._skip_ws()
-            if self._peek() != '"':
-                raise _JsonSyntaxError.at(self._pos, "expected string key")
-            key = self._parse_string()
-            self._skip_ws()
-            if self._peek() != ":":
-                raise _JsonSyntaxError.at(self._pos, "expected ':'")
-            self._pos += 1
-            self._skip_ws()
-            result[key] = self._parse_value()
-            self._skip_ws()
-            sep = self._peek()
-            self._pos += 1
-            if sep == "}":
-                return result
-            if sep != ",":
-                raise _JsonSyntaxError.at(self._pos - 1, "expected ',' or '}'")
-
-    def _parse_array(self) -> list[JsonValue]:
-        self._pos += 1
-        self._skip_ws()
-        result: list[JsonValue] = []
-        if self._peek() == "]":
-            self._pos += 1
-            return result
-        while True:
-            self._skip_ws()
-            result.append(self._parse_value())
-            self._skip_ws()
-            sep = self._peek()
-            self._pos += 1
-            if sep == "]":
-                return result
-            if sep != ",":
-                raise _JsonSyntaxError.at(self._pos - 1, "expected ',' or ']'")
-
-    def _parse_string(self) -> str:
-        self._pos += 1
-        chars: list[str] = []
-        escapes = {
-            '"': '"',
-            "\\": "\\",
-            "/": "/",
-            "b": "\b",
-            "f": "\f",
-            "n": "\n",
-            "r": "\r",
-            "t": "\t",
-        }
-        while self._pos < self._length:
-            ch = self._text[self._pos]
-            self._pos += 1
-            if ch == '"':
-                return "".join(chars)
-            if ord(ch) < _CONTROL_CHAR_LIMIT:
-                raise _JsonSyntaxError.at(self._pos - 1, "unescaped control char")
-            if ch != "\\":
-                chars.append(ch)
-                continue
-            esc = self._peek()
-            self._pos += 1
-            if esc in escapes:
-                chars.append(escapes[esc])
-            elif esc == "u":
-                chars.append(self._parse_unicode_escape())
-            else:
-                raise _JsonSyntaxError.at(self._pos - 1, f"bad escape \\{esc}")
-        raise _JsonSyntaxError.at(self._pos, "unterminated string")
-
-    def _parse_unicode_escape(self) -> str:
-        code = self._read_hex4()
-        if _SURROGATE_HIGH_START <= code <= _SURROGATE_HIGH_END:
-            if not self._text.startswith("\\u", self._pos):
-                raise _JsonSyntaxError.at(self._pos, "missing low surrogate")
-            self._pos += 2
-            low = self._read_hex4()
-            if not (_SURROGATE_LOW_START <= low <= _SURROGATE_LOW_END):
-                raise _JsonSyntaxError.at(self._pos - _HEX_DIGITS, "bad low surrogate")
-            combined = (
-                0x10000
-                + ((code - _SURROGATE_HIGH_START) << 10)
-                + (low - _SURROGATE_LOW_START)
-            )
-            return chr(combined)
-        return chr(code)
-
-    def _read_hex4(self) -> int:
-        end = self._pos + _HEX_DIGITS
-        if end > self._length:
-            raise _JsonSyntaxError.at(self._pos, "truncated unicode escape")
-        chunk = self._text[self._pos : end]
-        self._pos = end
-        try:
-            return int(chunk, 16)
-        except ValueError as exc:
-            raise _JsonSyntaxError.at(self._pos - _HEX_DIGITS, "bad hex") from exc
-
-    def _parse_number(self) -> int | float:
-        match = re.match(
-            r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?", self._text[self._pos :]
-        )
-        if match is None:
-            raise _JsonSyntaxError.at(self._pos, "invalid number")
-        token = match.group(0)
-        self._pos += len(token)
-        if "." in token or "e" in token or "E" in token:
-            return float(token)
-        return int(token)
-
-
-def _parse_json(text: str) -> JsonValue:
-    return _JsonParser(text).parse()
 
 
 def _check_leaf_name(entry: str, leaf: str) -> list[str]:
@@ -382,8 +165,8 @@ def _check_entry_path(entry: str) -> list[str]:
 
 def _validate_manifest(raw_bytes: bytes) -> list[str]:
     try:
-        parsed = _parse_json(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, _JsonSyntaxError) as exc:
+        parsed = parse_json(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, JsonSyntaxError) as exc:
         return [f"Invalid plugin/plugin.json: {exc}"]
 
     if not isinstance(parsed, dict):
@@ -411,8 +194,8 @@ def _validate_manifest(raw_bytes: bytes) -> list[str]:
 
 def _validate_sheets_schema(raw_bytes: bytes) -> list[str]:
     try:
-        parsed = _parse_json(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, _JsonSyntaxError) as exc:
+        parsed = parse_json(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, JsonSyntaxError) as exc:
         return [f"Invalid plugin/schema/sheets_schema.json: {exc}"]
 
     if not isinstance(parsed, dict):
@@ -590,220 +373,6 @@ def verify_package_zip(zip_path: Path) -> PackageVerification:
     )
 
 
-def _has_duplicates(state: WorkspaceState) -> tuple[bool, list[str]]:
-    issues: list[str] = []
-    card_ids = [card.card_id for card in state.cards]
-    if len(card_ids) != len(set(card_ids)):
-        issues.append("Duplicate card_id entries detected in Cards")
-
-    for card in state.cards:
-        version_ids = [version.version_id for version in card.versions]
-        if len(version_ids) != len(set(version_ids)):
-            issues.append(
-                f"Duplicate version_id entries detected in card {card.card_id}"
-            )
-
-    op_ids = [entry.operation_id for entry in state.history]
-    if len(op_ids) != len(set(op_ids)):
-        issues.append("Duplicate operation_id entries detected in History")
-
-    finding_ids = [finding.finding_id for finding in state.review_findings]
-    if len(finding_ids) != len(set(finding_ids)):
-        issues.append("Duplicate finding_id entries detected in Review")
-
-    obs_ids = [obs.observation_id for obs in state.speech_observations]
-    if len(obs_ids) != len(set(obs_ids)):
-        issues.append("Duplicate observation_id entries detected in Review")
-
-    ignored_keys = [(item.unit_key, item.sense_key) for item in state.ignored]
-    if len(ignored_keys) != len(set(ignored_keys)):
-        issues.append("Duplicate ignored sense entries detected in Ignored")
-
-    export_ids = [exp.export_id for exp in state.exports]
-    if len(export_ids) != len(set(export_ids)):
-        issues.append("Duplicate export_id entries detected in Exports")
-
-    return bool(issues), issues
-
-
-def _compare_cards_and_revisions(
-    pre_cards: tuple[QueueCard, ...], post_cards: tuple[QueueCard, ...]
-) -> tuple[bool, bool, list[str]]:
-    details: list[str] = []
-    pre_by_id = {card.card_id: card for card in pre_cards}
-    post_by_id = {card.card_id: card for card in post_cards}
-
-    preserved_queue = len(pre_cards) == len(post_cards) and set(pre_by_id) == set(
-        post_by_id
-    )
-    if not preserved_queue:
-        details.append("Queue card set changed during upgrade")
-
-    preserved_revisions = preserved_queue
-    for card_id, pre_card in pre_by_id.items():
-        post_card = post_by_id.get(card_id)
-        if post_card is None:
-            continue
-        if (
-            post_card.state != pre_card.state
-            or post_card.current_version != pre_card.current_version
-            or post_card.request_count != pre_card.request_count
-            or post_card.extra_contexts != pre_card.extra_contexts
-        ):
-            preserved_queue = False
-            details.append(f"Queue state changed for card {card_id}")
-        if post_card.versions != pre_card.versions:
-            preserved_revisions = False
-            details.append(f"Revisions changed for card {card_id}")
-
-    return preserved_queue, preserved_revisions, details
-
-
-def _verify_csv_alignment(
-    post_state: WorkspaceState, csv_text: str
-) -> tuple[bool, list[str]]:
-    expected_payloads = tuple(
-        card.current_version.payload
-        for card in post_state.cards
-        if card.state == CardQueueState.QUEUED
-    )
-    try:
-        parsed_payloads = parse_cards(csv_text, strict_quoting=True)
-    except CsvFormatError as exc:
-        return False, [f"CSV contract error after upgrade: {exc}"]
-
-    if parsed_payloads != expected_payloads:
-        return False, ["CSV content does not match queued cards after upgrade"]
-    if post_state.settings.csv_sync_state != CsvSyncState.SYNCED:
-        return False, [f"CSV sync state is {post_state.settings.csv_sync_state}"]
-    return True, []
-
-
-def _resource_ids_tuple(state: WorkspaceState) -> tuple[str, str, str, str, str]:
-    settings = state.settings
-    return (
-        settings.folder_id,
-        settings.database_id,
-        settings.csv_file_id,
-        settings.backup_folder_id,
-        settings.archive_folder_id,
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _PostUpgradeReadback:
-    state: WorkspaceState
-    rebuilt_link: str
-    csv_text: str
-    verified_link: str | None
-
-
-def _evaluate_upgrade_result(
-    pre_state: WorkspaceState, post: _PostUpgradeReadback, *, new_schema_version: str
-) -> UpgradeCheckResult:
-    post_state = post.state
-    details: list[str] = []
-    preserved_ids = (
-        _resource_ids_tuple(post_state) == _resource_ids_tuple(pre_state)
-        and post_state.settings.schema_version == new_schema_version
-    )
-    if not preserved_ids:
-        details.append("Workspace resource IDs or schema_version were not preserved")
-
-    pre_link = pre_state.settings.csv_link
-    preserved_csv_link = (
-        post_state.settings.csv_link == pre_link
-        and post.rebuilt_link == pre_link
-        and post.verified_link == pre_link
-    )
-    if not preserved_csv_link:
-        details.append("Permanent CSV link changed during upgrade")
-
-    preserved_queue, preserved_revisions, card_details = _compare_cards_and_revisions(
-        pre_state.cards, post_state.cards
-    )
-    details.extend(card_details)
-
-    if (
-        post_state.vocabulary != pre_state.vocabulary
-        or post_state.snapshots != pre_state.snapshots
-    ):
-        preserved_revisions = False
-        details.append("Vocabulary index or snapshots changed during upgrade")
-
-    preserved_history = (
-        post_state.history == pre_state.history
-        and post_state.exports == pre_state.exports
-    )
-    if not preserved_history:
-        details.append("History or export records changed during upgrade")
-
-    preserved_review_decisions = (
-        post_state.review_findings == pre_state.review_findings
-        and post_state.speech_observations == pre_state.speech_observations
-    )
-    if not preserved_review_decisions:
-        details.append("Review decisions or speech observations changed during upgrade")
-
-    preserved_ignored = post_state.ignored == pre_state.ignored
-    if not preserved_ignored:
-        details.append("Ignored senses changed during upgrade")
-
-    duplicate_entries_found, dup_details = _has_duplicates(post_state)
-    details.extend(dup_details)
-
-    csv_matches_queue, csv_details = _verify_csv_alignment(post_state, post.csv_text)
-    details.extend(csv_details)
-
-    if not details:
-        details.append("All workspace IDs, data, and permanent CSV link preserved")
-
-    return UpgradeCheckResult(
-        preserved_ids=preserved_ids,
-        preserved_csv_link=preserved_csv_link,
-        preserved_queue=preserved_queue,
-        preserved_revisions=preserved_revisions,
-        preserved_history=preserved_history,
-        preserved_review_decisions=preserved_review_decisions,
-        preserved_ignored=preserved_ignored,
-        duplicate_entries_found=duplicate_entries_found,
-        csv_matches_queue=csv_matches_queue,
-        details=tuple(details),
-    )
-
-
-def verify_upgrade_preserves_workspace(
-    backend: InMemoryDriveBackend, *, new_schema_version: str, owner: str, now: datetime
-) -> UpgradeCheckResult:
-    """Verify T25: upgrading schema and reconnecting preserves all workspace state.
-
-    Returns:
-        Structured check result across IDs, CSV link, queue, history, and review state.
-
-    """
-    pre_state = backend.load_state()
-    backend.setup_workspace(owner=owner, now=now)
-    after_setup = backend.load_state()
-    if after_setup.settings.schema_version != new_schema_version:
-        updated_settings = replace(
-            after_setup.settings, schema_version=new_schema_version
-        )
-        backend.commit_state(replace(after_setup, settings=updated_settings))
-
-    rebuilt_link = backend.rebuild_csv()
-
-    # Read back state as seen from a second chat.
-    readback = _PostUpgradeReadback(
-        state=backend.load_state(),
-        rebuilt_link=rebuilt_link,
-        csv_text=backend.read_csv(),
-        verified_link=backend.get_verified_csv_link(),
-    )
-    return _evaluate_upgrade_result(
-        pre_state, readback, new_schema_version=new_schema_version
-    )
-
-
 class _CliArgs(argparse.Namespace):
     command: str = ""
     repo_root: Path | None = None
@@ -890,6 +459,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_verify(cli_args.zip_path)
     return 1
 
+
+__all__ = [
+    "FIXED_ZIP_TIMESTAMP",
+    "OPTIONAL_DOC_ENTRIES",
+    "REQUIRED_PACKAGE_ENTRIES",
+    "PackageBuildReport",
+    "PackageValidationError",
+    "PackageVerification",
+    "UpgradeCheckResult",
+    "build_plugin_zip",
+    "main",
+    "verify_package_zip",
+    "verify_upgrade_preserves_workspace",
+]
 
 if __name__ == "__main__":
     raise SystemExit(main())

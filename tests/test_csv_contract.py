@@ -185,6 +185,52 @@ def test_rejects_invalid_ipa_and_tense_labels(bad_ipa: str) -> None:
         serialize_cards([bad_payload])
 
 
+@pytest.mark.parametrize(
+    ("study_form", "bad_ipa"),
+    [
+        ("to follow up on", "[to follow up on]"),
+        ("to follow up on", "[TO FOLLOW UP ON]"),
+        ("color", "[color]"),
+    ],
+)
+def test_rejects_orthography_as_ipa(study_form: str, bad_ipa: str) -> None:
+    bad_payload = replace(_BASE_CARD, study_form=study_form, ipa=bad_ipa)
+    errors = validate_card_payload(bad_payload)
+    assert errors
+    with pytest.raises(CsvFormatError):
+        serialize_cards([bad_payload])
+
+
+@pytest.mark.parametrize(
+    ("study_form", "valid_ipa"),
+    [("test", "[t\u025bst]"), ("big", "[b\u026a\u0261]"), ("fair", "[f\u025br]")],
+)
+def test_allows_genuine_short_phonetic_ipa(study_form: str, valid_ipa: str) -> None:
+    payload = replace(_BASE_CARD, study_form=study_form, ipa=valid_ipa)
+    assert not validate_card_payload(payload)
+
+
+@pytest.mark.parametrize(
+    "bad_translation",
+    [
+        "значение «to follow up on»",
+        'значение "test phrase"',
+        "TODO",
+        "todo",
+        "TBD",
+        "...",
+        "???",
+        "-",
+    ],
+)
+def test_rejects_placeholder_translations(bad_translation: str) -> None:
+    bad_payload = replace(_BASE_CARD, translation_ru=bad_translation)
+    errors = validate_card_payload(bad_payload)
+    assert errors
+    with pytest.raises(CsvFormatError):
+        serialize_cards([bad_payload])
+
+
 def test_rejects_malformed_csv_and_unquoted_when_strict() -> None:
     unclosed_quote = '"a";"[a]";"\u0431";"c";"\u0433";"d";"e\n'
     with pytest.raises(CsvFormatError):

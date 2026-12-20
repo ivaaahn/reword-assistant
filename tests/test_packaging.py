@@ -7,7 +7,16 @@ from pathlib import Path
 
 import pytest
 
+import reword_assistant.packaging as packaging_module
 from reword_assistant.csv_codec import parse_cards
+from reword_assistant.json_codec import (
+    JsonSyntaxError,
+    expect_array,
+    expect_int,
+    expect_object,
+    expect_str,
+    parse_json,
+)
 from reword_assistant.models import (
     CardLinguistics,
     CardMetadata,
@@ -40,9 +49,12 @@ from reword_assistant.packaging import (
     build_plugin_zip,
     main,
     verify_package_zip,
-    verify_upgrade_preserves_workspace,
 )
 from reword_assistant.storage import InMemoryDriveBackend
+from reword_assistant.upgrade_check import (
+    UpgradeCheckResult,
+    verify_upgrade_preserves_workspace,
+)
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _OWNER = "learner@example.com"
@@ -622,3 +634,90 @@ def test_cli_build_and_verify(
     ])
     assert fail_code == 1
     assert capsys.readouterr().err
+
+
+def test_json_codec_parses_rfc8259_values_and_helpers() -> None:
+    expected_count = 42
+    expected_neg = -3
+    expected_ratio = 150.0
+    raw = (
+        '{"name": "reword\\n\\t\\"\\\\\\/", "count": 42, "neg": -3, '
+        '"ratio": 1.5e2, "ok": true, "bad": false, "extra": null, '
+        '"emoji": "\\uD83D\\uDE00", "items": [1, "two", {"nested": true}]}'
+    )
+    root = expect_object(parse_json(raw), context="root")
+    assert expect_str(root["name"]) == 'reword\n\t"\\/'
+    assert expect_int(root["count"]) == expected_count
+    assert expect_int(root["neg"]) == expected_neg
+    assert root["ratio"] == pytest.approx(expected_ratio)
+    assert root["ok"] is True
+    assert root["bad"] is False
+    assert root["extra"] is None
+    assert expect_str(root["emoji"]) == "\U0001f600"
+
+    items = expect_array(root["items"], context="items")
+    assert expect_int(items[0]) == 1
+    assert expect_str(items[1]) == "two"
+    nested = expect_object(items[2])
+    assert nested["nested"] is True
+    assert parse_json("{}") == {}
+    assert parse_json("[]") == []
+
+
+@pytest.mark.parametrize(
+    "bad_json",
+    [
+        "",
+        "   ",
+        "{",
+        "[",
+        '{"a": 1} trailing',
+        '{"a": 01}',
+        '{"a": tru}',
+        '{"a": "unterminated}',
+        '{"a": "bad\\xescape"}',
+        '{"a": "ctrl\nchar"}',
+        '{"a": "\\u12"}',
+        '{"a": "\\u12ZZ"}',
+        '{"a": "\\uD83D"}',
+        '{"a": "\\uD83D\\u0041"}',
+        "[1, 2",
+        "[1 2]",
+        "{1: 2}",
+        '{"a" 1}',
+        '{"a": 1; "b": 2}',
+        "undefined",
+    ],
+)
+def test_json_codec_rejects_malformed_json(bad_json: str) -> None:
+    with pytest.raises(JsonSyntaxError):
+        parse_json(bad_json)
+
+
+def test_json_codec_expect_helpers_reject_wrong_types() -> None:
+    with pytest.raises(JsonSyntaxError, match="payload must be a JSON object"):
+        expect_object([1, 2], context="payload")
+    with pytest.raises(JsonSyntaxError, match="items must be a JSON array"):
+        expect_array({"k": "v"}, context="items")
+    with pytest.raises(JsonSyntaxError, match="title must be a JSON string"):
+        expect_str(123, context="title")
+    with pytest.raises(JsonSyntaxError, match="count must be a JSON integer"):
+        expect_int("42", context="count")
+    bool_val = parse_json("true")
+    with pytest.raises(JsonSyntaxError, match="flag must be a JSON integer"):
+        expect_int(bool_val, context="flag")
+
+
+def test_packaging_upgrade_check_and_json_codec_separation() -> None:
+    assert UpgradeCheckResult.__module__ == "reword_assistant.upgrade_check"
+    assert (
+        verify_upgrade_preserves_workspace.__module__
+        == "reword_assistant.upgrade_check"
+    )
+    assert packaging_module.UpgradeCheckResult is UpgradeCheckResult
+    assert (
+        packaging_module.verify_upgrade_preserves_workspace
+        is verify_upgrade_preserves_workspace
+    )
+    assert not hasattr(packaging_module, "_JsonParser")
+    assert not hasattr(packaging_module, "_parse_json")

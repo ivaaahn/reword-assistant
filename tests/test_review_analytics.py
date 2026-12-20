@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
+from reword_assistant.linguistics import sanitize_encounter_context
 from reword_assistant.models import (
     CardPayload,
     Confidence,
@@ -33,6 +34,12 @@ from reword_assistant.review_analytics import (
     reconcile_review_decisions_with_snapshot,
     run_deep_review,
     select_review_scope,
+)
+from reword_assistant.text_matching import (
+    deduplicate_reword_cards,
+    ru_stem,
+    ru_tokens,
+    tokens_match,
 )
 
 NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -1038,3 +1045,48 @@ def test_active_speech_isolated_from_reword_journal() -> None:
     assert len(recs.active_speech_items) == 1
     assert recs.active_speech_items[0].source_label == "active_speech"
     assert recs.active_speech_items[0].last_event_at is None
+
+
+def test_f12_active_speech_and_context_strip_standalone_names_and_chat_id() -> None:
+    observations = analyze_active_speech(
+        ("Alice will pick Bob up at seven and depend from timing.",),
+        topic="Alice will pick Bob up at seven.",
+        chat_id="secret-chat-id",
+        now=NOW,
+        explicit_command=True,
+    )
+    assert len(observations) == 1
+    obs = observations[0]
+    assert "Alice" not in obs.topic
+    assert "Bob" not in obs.topic
+    assert obs.natural_us_variant == "depend on"
+
+    ctx = sanitize_encounter_context(
+        topic="Sync with Bob",
+        phrase="Alice will pick Bob up at seven.",
+        chat_id="secret-chat-id",
+    )
+    assert "Alice" not in ctx.phrase
+    assert "Bob" not in ctx.phrase
+    assert "Bob" not in ctx.topic
+    assert not ctx.chat_id
+
+
+def test_s5_and_f6_shared_text_matching_and_placeholder_detection() -> None:
+    assert tokens_match(ru_stem("отложить"), ru_stem("перенести"))
+    assert "переп" in ru_tokens("перепроверить")
+
+    c1 = _make_card("c-dup")
+    c2 = _make_card("c-dup")
+    assert len(deduplicate_reword_cards((c1, c2))) == 1
+
+    placeholder_card = _make_card(
+        "c-stub", replace(_BASE_PAYLOAD, translation_ru="значение «to double-check»")
+    )
+    findings = run_deep_review(_make_snapshot((placeholder_card,)), now=NOW)
+    assert any(
+        f.field_name == "translation_ru"
+        and f.severity is Severity.CRITICAL
+        and f.category == "translation_error"
+        for f in findings
+    )

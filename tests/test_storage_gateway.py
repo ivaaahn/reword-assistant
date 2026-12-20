@@ -1,4 +1,4 @@
-import json
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from reword_assistant.csv_codec import parse_cards, serialize_cards
+from reword_assistant.json_codec import expect_array, expect_object, parse_json
 from reword_assistant.models import (
     CardLinguistics,
     CardMetadata,
@@ -18,6 +19,7 @@ from reword_assistant.models import (
     DriveResourceKind,
     EncounterContext,
     ExportItem,
+    ExportItemStatus,
     ExportRecord,
     HistoryAction,
     HistoryEntry,
@@ -43,8 +45,10 @@ from reword_assistant.storage import (
     DriveUnavailableError,
     InMemoryDriveBackend,
     LostWriteResponseError,
+    OptimisticLockError,
     ResourceIntegrityError,
     WorkspaceState,
+    build_sheet_rows,
 )
 
 _NOW = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
@@ -573,19 +577,18 @@ def test_status_reports_snapshot_missing_and_age_warnings() -> None:
 
 
 def _load_schema_columns() -> dict[str, list[str]]:
-    raw_schema: object = json.loads(_SCHEMA_PATH.read_text(encoding="utf-8"))
-    assert isinstance(raw_schema, dict)
-    raw_sheets: object = raw_schema["sheets"]
-    assert isinstance(raw_sheets, list)
+    raw_schema = expect_object(
+        parse_json(_SCHEMA_PATH.read_text(encoding="utf-8")), context="schema"
+    )
+    raw_sheets = expect_array(raw_schema["sheets"], context="sheets")
     expected_columns_by_sheet: dict[str, list[str]] = {}
     for sheet_def in raw_sheets:
-        assert isinstance(sheet_def, dict)
-        name = sheet_def["name"]
-        cols = sheet_def["columns"]
+        sheet_obj = expect_object(sheet_def, context="sheet")
+        name = sheet_obj["name"]
+        cols = expect_array(sheet_obj["columns"], context="columns")
         assert isinstance(name, str)
-        assert isinstance(cols, list)
         expected_columns_by_sheet[name] = [
-            str(col["name"]) for col in cols if isinstance(col, dict)
+            str(expect_object(col, context="column")["name"]) for col in cols
         ]
     return expected_columns_by_sheet
 
@@ -719,3 +722,181 @@ def test_export_sheet_rows_outputs_all_seven_stringified_sheets() -> None:
     }
     assert expected_settings_keys.issubset(set(settings_map))
     assert all(row["updated_at"] for row in sheets["Settings"])
+
+
+def test_f9_parallel_threads_optimistic_lock_prevents_silent_data_loss() -> None:
+    backend = InMemoryDriveBackend()
+    backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    card_a = _make_card("c-a", "to follow up", "доуточнить", operation_id="op-a")
+    card_b = _make_card("c-b", "to wrap up", "завершить", operation_id="op-b")
+    barrier = threading.Barrier(2)
+
+    def _wait_hook(_state: WorkspaceState) -> None:
+        barrier.wait(timeout=5.0)
+
+    backend.set_before_commit_hook(_wait_hook)
+
+    winners: list[tuple[str, WorkspaceState]] = []
+    losers: list[tuple[str, OptimisticLockError]] = []
+    outcomes_lock = threading.Lock()
+
+    def worker(name: str, card: QueueCard) -> None:
+        loaded = backend.load_state()
+        assert loaded.revision == 0
+        try:
+            committed = backend.commit_state(
+                replace(loaded, cards=(*loaded.cards, card))
+            )
+        except OptimisticLockError as exc:
+            with outcomes_lock:
+                losers.append((name, exc))
+        else:
+            with outcomes_lock:
+                winners.append((name, committed))
+
+    threads = [
+        threading.Thread(target=worker, args=("t1", card_a)),
+        threading.Thread(target=worker, args=("t2", card_b)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5.0)
+    backend.set_before_commit_hook(None)
+
+    assert len(winners) == 1
+    assert len(losers) == 1
+    assert winners[0][1].revision == 1
+    assert losers[0][1].expected_revision == 0
+    assert losers[0][1].actual_revision == 1
+
+    winning_card = card_a if winners[0][0] == "t1" else card_b
+    losing_card = card_b if winners[0][0] == "t1" else card_a
+    persisted = backend.load_state()
+    assert persisted.cards == (winning_card,)
+
+    retried = backend.commit_state(
+        replace(persisted, cards=(*persisted.cards, losing_card))
+    )
+    assert retried.revision == _EXPECTED_VERSIONS
+    assert retried.cards == (winning_card, losing_card)
+
+
+def test_f9_explicit_expected_revision_mismatch_raises() -> None:
+    backend = InMemoryDriveBackend()
+    backend.setup_workspace(owner=_OWNER, now=_NOW)
+    card = _make_card("c-1", "to follow up", "доуточнить")
+    committed = backend.commit_state(replace(backend.load_state(), cards=(card,)))
+
+    with pytest.raises(OptimisticLockError) as exc_info:
+        backend.commit_state(committed, expected_revision=0)
+    assert exc_info.value.expected_revision == 0
+    assert exc_info.value.actual_revision == 1
+    assert backend.load_state().revision == 1
+
+
+def test_f11_export_history_uses_explicit_status_without_inventing_snapshot() -> None:
+    backend = InMemoryDriveBackend()
+    backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    card = _make_card(
+        "c-1", "to follow up on", "уточнить", queue_state=CardQueueState.IMPORTED
+    )
+    v2_payload = _make_payload("to follow up on", "уточнить статус")
+    export = ExportRecord(
+        export_id="exp-1",
+        created_at=_NOW,
+        items=(
+            ExportItem(
+                card_id="c-1",
+                version_id="c-1-v1",
+                version_number=1,
+                study_form="to follow up on",
+                translation_ru="уточнить",
+                payload=card.current_version.payload,
+            ),
+            ExportItem(
+                card_id="c-1",
+                version_id="c-1-v2",
+                version_number=2,
+                study_form="to follow up on",
+                translation_ru="уточнить статус",
+                payload=v2_payload,
+            ),
+        ),
+        confirmed_version_ids=frozenset({"c-1-v1"}),
+        csv_sha256="deadbeef",
+        item_statuses=(
+            ("c-1-v1", ExportItemStatus.CONFIRMED),
+            ("c-1-v2", ExportItemStatus.SUPERSEDED_TO_REVIEW),
+        ),
+    )
+    state = WorkspaceState(
+        settings=backend.load_state().settings,
+        cards=(card,),
+        exports=(export,),
+        snapshots=(),
+        revision=1,
+    )
+
+    export_rows = build_sheet_rows(state)["Exports"]
+    statuses_by_item = {
+        row["export_item_id"]: row["confirmation_status"] for row in export_rows
+    }
+    assert statuses_by_item == {
+        "exp-1:c-1-v1": "confirmed",
+        "exp-1:c-1-v2": "superseded_to_review",
+    }
+    assert "reconciled_by_snapshot" not in statuses_by_item.values()
+
+
+def test_f12_cards_sheet_never_leaks_chat_id_from_contexts() -> None:
+    backend = InMemoryDriveBackend()
+    backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    base_card = _make_card("c-1", "to wrap up", "подвести итог")
+    v1 = base_card.current_version
+    v1_ctx = replace(
+        v1.metadata,
+        context=EncounterContext(
+            topic="planning", phrase="Let's wrap up.", chat_id="secret-chat-primary"
+        ),
+    )
+    card = replace(
+        base_card,
+        current_version=replace(v1, metadata=v1_ctx),
+        versions=(replace(v1, metadata=v1_ctx),),
+        extra_contexts=(
+            EncounterContext(
+                topic="release sync",
+                phrase="Let's wrap up the call.",
+                chat_id="secret-chat-extra-42",
+            ),
+        ),
+    )
+    state = WorkspaceState(
+        settings=backend.load_state().settings, cards=(card,), revision=1
+    )
+
+    cards_rows = build_sheet_rows(state)["Cards"]
+    assert len(cards_rows) == 1
+    row = cards_rows[0]
+    for value in row.values():
+        assert "chat_id" not in value
+        assert "secret-chat-primary" not in value
+        assert "secret-chat-extra-42" not in value
+
+    alt_items = expect_array(
+        parse_json(row["alt_examples_json"]), context="alt_examples_json"
+    )
+    assert alt_items == [
+        ["Alt example.", "Альтернативный пример."],
+        {"topic": "release sync", "phrase": "Let's wrap up the call."},
+    ]
+    notes_meta = expect_object(
+        parse_json(row["notes_meta_json"]), context="notes_meta_json"
+    )
+    assert notes_meta["extra_contexts"] == [
+        {"topic": "release sync", "phrase": "Let's wrap up the call."}
+    ]

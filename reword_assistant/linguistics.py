@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import KW_ONLY, dataclass
+from dataclasses import KW_ONLY, dataclass, replace
 from enum import StrEnum, auto
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,13 @@ from reword_assistant.models import (
     Priority,
     SourceKind,
 )
+from reword_assistant.text_matching import (
+    deduplicate_reword_cards,
+    infer_pos_hint,
+    is_placeholder_translation,
+    match_case,
+    ru_overlap_stats,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -30,16 +37,11 @@ if TYPE_CHECKING:
     )
 
 _MAX_CONTEXT_LENGTH = 140
-_MIN_WORD_LEN = 3
-_MIN_PHRASAL_LEN = 3
-_MIN_STEM_PREFIX = 4
-_MEDIUM_WORD_LEN = 5
-_LONG_WORD_LEN = 7
+_MIN_PROPER_NAME_LEN = 2
 _STRONG_SENSE_COVERAGE = 0.6
 _MIN_WEAK_EXAMPLE_WORDS = 3
 _MAX_EXTRACTED_WORDS = 7
 _MIN_POLYSEMOUS_PARTS = 2
-_GLOSS_PARTS_COUNT = 2
 _HIGH_VOCAB_RANK = 999
 _DEFAULT_VOCAB_RANK = 99
 
@@ -197,7 +199,228 @@ _MARKER_NAME_RE = re.compile(
     r"(?=\s|[,.:;!?]|$)"
 )
 _TWO_WORD_NAME_RE = re.compile(rf"\b(?P<name>{_CAP_WORD}\s+{_CAP_WORD})\b")
+_STANDALONE_WORD_RE = re.compile(
+    rf"(?<![A-Za-z{_CYR_UPPER}{_CYR_LOWER}0-9_])"
+    rf"([A-Za-z{_CYR_UPPER}{_CYR_LOWER}]+)"
+    r"(?:['\u2019]s)?"
+    rf"(?![A-Za-z{_CYR_UPPER}{_CYR_LOWER}0-9_])"
+)
+_TITLE_WORD_RE = re.compile(rf"^{_CAP_WORD}$")
+_SENTENCE_START_CHARS = frozenset(".!?:;\n\r([{\"'«\u2014\u2013-")
+_CAPITALIZED_ONLY_FIRST_NAMES = frozenset({
+    "bob",
+    "tom",
+    "mark",
+    "bill",
+    "nick",
+    "max",
+    "maxim",
+    "roman",
+    "роман",
+    "романа",
+    "роману",
+    "романом",
+    "романе",
+})
+_PERSON_FIRST_NAMES = frozenset({
+    "alice",
+    "bob",
+    "charlie",
+    "dave",
+    "david",
+    "john",
+    "jane",
+    "alex",
+    "alexander",
+    "mike",
+    "michael",
+    "sarah",
+    "emma",
+    "anna",
+    "elena",
+    "maria",
+    "olga",
+    "kate",
+    "katya",
+    "peter",
+    "paul",
+    "tom",
+    "nick",
+    "ivan",
+    "dmitry",
+    "sergey",
+    "maxim",
+    "andrey",
+    "roman",
+    "anton",
+    "igor",
+    "oleg",
+    "boris",
+    "vladimir",
+    "natasha",
+    "svetlana",
+    "tatyana",
+    "lisa",
+    "laura",
+    "emily",
+    "mark",
+    "bill",
+    "max",
+    "kevin",
+    "brian",
+    "james",
+    "robert",
+    "william",
+    "daniel",
+    "matthew",
+    "steven",
+    "andrew",
+    "thomas",
+    "claire",
+    "sophie",
+    "chloe",
+    "julia",
+    "иван",
+    "ивана",
+    "ивану",
+    "иваном",
+    "иване",
+    "анна",
+    "анны",
+    "анне",
+    "анну",
+    "анной",
+    "мария",
+    "марии",
+    "марию",
+    "марией",
+    "дмитрий",
+    "дмитрия",
+    "дмитрию",
+    "дмитрием",
+    "дмитрии",
+    "сергей",
+    "сергея",
+    "сергею",
+    "сергеем",
+    "\u0441\u0435\u0440\u0433\u0435\u0435",
+    "ольга",
+    "ольги",
+    "ольге",
+    "ольгу",
+    "ольгой",
+    "елена",
+    "елены",
+    "елене",
+    "елену",
+    "еленой",
+    "алексей",
+    "алексея",
+    "алексею",
+    "алексеем",
+    "алексее",
+    "пётр",
+    "петр",
+    "петра",
+    "петру",
+    "петром",
+    "петре",
+    "борис",
+    "бориса",
+    "борису",
+    "борисом",
+    "борисе",
+    "андрей",
+    "андрея",
+    "андрею",
+    "андреем",
+    "андрее",
+    "максим",
+    "максима",
+    "максиму",
+    "максимом",
+    "максиме",
+    "наталья",
+    "натальи",
+    "наталье",
+    "наталью",
+    "натальей",
+    "наташа",
+    "наташи",
+    "наташе",
+    "наташу",
+    "наташей",
+    "светлана",
+    "светланы",
+    "светлане",
+    "светлану",
+    "светланой",
+    "татьяна",
+    "татьяны",
+    "татьяне",
+    "татьяну",
+    "татьяной",
+    "владимир",
+    "владимира",
+    "владимиру",
+    "владимиром",
+    "владимире",
+    "игорь",
+    "игоря",
+    "игорю",
+    "игорем",
+    "игоре",
+    "олег",
+    "олега",
+    "олегу",
+    "олегом",
+    "олеге",
+    "виктор",
+    "виктора",
+    "виктору",
+    "виктором",
+    "викторе",
+    "екатерина",
+    "екатерины",
+    "екатерине",
+    "екатерину",
+    "екатериной",
+    "катя",
+    "кати",
+    "кате",
+    "катю",
+    "катей",
+    "павел",
+    "павла",
+    "павлу",
+    "павлом",
+    "павле",
+    "михаил",
+    "михаила",
+    "михаилу",
+    "михаилом",
+    "михаиле",
+    "роман",
+    "романа",
+    "роману",
+    "романом",
+    "романе",
+    "антон",
+    "антона",
+    "антону",
+    "антоном",
+    "антоне",
+})
 _NON_PERSON_PROPER_NOUNS = frozenset({
+    "i",
+    "i'm",
+    "i'll",
+    "i've",
+    "i'd",
+    "i\u2019m",
+    "i\u2019ll",
+    "i\u2019ve",
+    "i\u2019d",
     "monday",
     "tuesday",
     "wednesday",
@@ -218,10 +441,38 @@ _NON_PERSON_PROPER_NOUNS = frozenset({
     "november",
     "december",
     "reword",
+    "gpt",
+    "chatgpt",
+    "codex",
+    "oxford",
     "english",
     "russian",
     "american",
     "british",
+    "terminal",
+    "arrivals",
+    "departures",
+    "api",
+    "csv",
+    "pdf",
+    "ipa",
+    "cefr",
+    "iphone",
+    "mac",
+    "ios",
+    "google",
+    "drive",
+    "sqlite",
+    "user",
+    "assistant",
+    "page",
+    "sample",
+    "vocab",
+    "vocabulary",
+    "q1",
+    "q2",
+    "q3",
+    "q4",
 })
 _INTERNAL_SYSTEMS_RE = re.compile(
     rf"(?<![A-Za-z{_CYR_UPPER}{_CYR_LOWER}0-9])(?:"
@@ -253,6 +504,30 @@ def _strip_two_word_name(match: re.Match[str]) -> str:
     if any(word.lower() in _NON_PERSON_PROPER_NOUNS for word in name.split()):
         return match.group(0)
     return " "
+
+
+def _strip_person_and_proper_names(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        start, end = match.span(1)
+        word = match.string[start:end]
+        lower = word.lower()
+        if lower in _NON_PERSON_PROPER_NOUNS:
+            return match.group(0)
+        if lower in _PERSON_FIRST_NAMES and (
+            lower not in _CAPITALIZED_ONLY_FIRST_NAMES or word[:1].isupper()
+        ):
+            return " "
+        if (
+            len(word) >= _MIN_PROPER_NAME_LEN
+            and _TITLE_WORD_RE.fullmatch(word) is not None
+        ):
+            prefix = text[: match.start()].rstrip()
+            is_sentence_start = not prefix or prefix[-1] in _SENTENCE_START_CHARS
+            if not is_sentence_start:
+                return " "
+        return match.group(0)
+
+    return _STANDALONE_WORD_RE.sub(_replace, text)
 
 
 def _truncate_phrase(text: str, max_len: int = _MAX_CONTEXT_LENGTH) -> str:
@@ -300,6 +575,7 @@ def sanitize_context_text(text: str) -> str:
 
     cleaned = _MARKER_NAME_RE.sub(_strip_marker_name, cleaned)
     cleaned = _TWO_WORD_NAME_RE.sub(_strip_two_word_name, cleaned)
+    cleaned = _strip_person_and_proper_names(cleaned)
     cleaned = _EMAIL_HEADER_PREFIX_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned)
     cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
@@ -318,31 +594,22 @@ def sanitize_encounter_context(
     """Build an EncounterContext with sanitized topic and phrase.
 
     Returns:
-        Sanitized EncounterContext instance.
+        Sanitized EncounterContext instance without raw chat_id.
 
     """
+    _ = chat_id
     clean_topic = sanitize_context_text(topic)
     if topic.strip() and not clean_topic:
         clean_topic = "work context"
     clean_phrase = sanitize_context_text(phrase)
     if phrase.strip() and not clean_phrase:
         clean_phrase = "anonymized context"
-    return EncounterContext(
-        topic=clean_topic, phrase=clean_phrase, chat_id=chat_id.strip()
-    )
+    return EncounterContext(topic=clean_topic, phrase=clean_phrase, chat_id="")
 
 
 # ---------------------------------------------------------------------------
 # Canonical Unit Keys & Normalization (T06)
 # ---------------------------------------------------------------------------
-
-
-def _match_case(source: str, target: str) -> str:
-    if source.isupper():
-        return target.upper()
-    if source[:1].isupper():
-        return target[:1].upper() + target[1:]
-    return target
 
 
 def normalize_spelling_us(expression: str) -> tuple[str, str | None]:
@@ -362,7 +629,7 @@ def normalize_spelling_us(expression: str) -> tuple[str, str | None]:
         part = match.group(0)
         lower = part.lower()
         if lower in US_UK_SPELLING_MAP:
-            normalized_parts.append(_match_case(part, US_UK_SPELLING_MAP[lower]))
+            normalized_parts.append(match_case(part, US_UK_SPELLING_MAP[lower]))
             changed = True
         else:
             normalized_parts.append(part)
@@ -446,6 +713,12 @@ class PreparationStatus(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class SuppliedCardDraft:
+    payload: CardPayload
+    linguistics: CardLinguistics
+
+
+@dataclass(frozen=True, slots=True)
 class CardDraftRequest:
     raw_expression: str
     sense_key: str | None = None
@@ -455,6 +728,7 @@ class CardDraftRequest:
     special_form_practice: bool = False
     part_of_speech: PartOfSpeech | None = None
     preferred_examples: tuple[tuple[str, str], ...] = ()
+    supplied_card: SuppliedCardDraft | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1445,6 +1719,301 @@ _LEXICON: dict[str, tuple[_LexiconSense, ...]] = {
             part_of_speech=PartOfSpeech.EXPRESSION,
         ),
     ),
+    "take": (
+        _LexiconSense(
+            sense_key="take_general",
+            study_form="to take",
+            ipa="[tu te\u026ak]",
+            translation_ru="брать, взять",
+            gloss="взять предмет, воспользоваться транспортом или принять решение",
+            example1_en="Don't forget to take your passport.",
+            example1_ru="\u041d\u0435 забудь взять свой паспорт.",
+            example2_en="Please take a few notes during the architecture call.",
+            example2_ru=(
+                "Пожалуйста, сделай несколько заметок во время созвона по архитектуре."
+            ),
+            priority=Priority.P1,
+            cefr=CefrLevel.A1,
+            part_of_speech=PartOfSpeech.VERB,
+        ),
+    ),
+    "follow up on": (
+        _LexiconSense(
+            sense_key="follow_up_on",
+            study_form="to follow up on",
+            ipa="[tu \u02c8f\u0251lo\u028a \u028cp \u0251n]",
+            translation_ru="вернуться к вопросу, проследить за статусом",
+            gloss="уточнить продвижение дела или вернуться к обсуждению",
+            example1_en="I wanted to follow up on my request.",
+            example1_ru="Я хотел уточнить, как продвигается мой запрос.",
+            example2_en=(
+                "Let's follow up on the client's feedback during tomorrow's call."
+            ),
+            example2_ru=("Давай вернёмся к отзыву клиента на завтрашнем созвоне."),
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "walk through": (
+        _LexiconSense(
+            sense_key="walk_through",
+            study_form="to walk someone through something",
+            ipa=(
+                "[tu w\u0254k \u02c8s\u028cmw\u028cn \u03b8ru "
+                "\u02c8s\u028cm\u03b8\u026a\u014b]"
+            ),
+            translation_ru="пошагово объяснить кому-то что-то",
+            gloss="последовательно провести человека по всем шагам процесса",
+            example1_en="Could you walk me through the setup?",
+            example1_ru="Можешь пошагово объяснить мне настройку?",
+            example2_en=(
+                "Let me walk the team through the release checklist before Friday."
+            ),
+            example2_ru=("Давай я проведу команду по чек-листу релиза до пятницы."),
+            priority=Priority.P1,
+            cefr=CefrLevel.B2,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "push back a meeting": (
+        _LexiconSense(
+            sense_key="push_back_meeting",
+            study_form="to push back a meeting",
+            ipa="[tu p\u028a\u0283 b\u00e6k \u0259 \u02c8mit\u026a\u014b]",
+            translation_ru="перенести встречу на более позднее время",
+            gloss="сдвинуть начало встречи или срок на более позднее время",
+            example1_en="Can we push back the meeting by an hour?",
+            example1_ru="Можем сдвинуть встречу на час позже?",
+            example2_en=(
+                "We had to push back the meeting until the design review finished."
+            ),
+            example2_ru=(
+                "Нам пришлось перенести встречу до завершения проверки дизайна."
+            ),
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "push back": (
+        _LexiconSense(
+            sense_key="push_back_delay",
+            study_form="to push back",
+            ipa="[tu p\u028a\u0283 b\u00e6k]",
+            translation_ru="перенести на позже, сдвинуть срок",
+            gloss="отложить запланированную встречу или дедлайн",
+            example1_en="Let's push back the call until three.",
+            example1_ru="Давай перенесём созвон на три часа.",
+            example2_en=(
+                "The team decided to push back the launch by one week for testing."
+            ),
+            example2_ru=("Команда решила сдвинуть запуск на неделю ради тестирования."),
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "wrap up": (
+        _LexiconSense(
+            sense_key="wrap_up_finish",
+            study_form="to wrap up",
+            ipa="[tu r\u00e6p \u028cp]",
+            translation_ru="завершить, подвести итоги",
+            gloss="успешно закончить встречу, задачу или обсуждение",
+            example1_en="Let's wrap up for today.",
+            example1_ru="Давай на сегодня заканчивать.",
+            example2_en=("We still have ten minutes to wrap up the Q4 planning call."),
+            example2_ru=(
+                "\u0423 нас ещё есть десять минут, чтобы подвести итоги созвона "
+                "по планированию."
+            ),
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "call off": (
+        _LexiconSense(
+            sense_key="call_off_cancel",
+            study_form="to call off",
+            ipa="[tu k\u0254l \u0254f]",
+            translation_ru="отменить (встречу, поездку, событие)",
+            gloss="полностью отменить запланированное мероприятие",
+            example1_en="They decided to call off the trip.",
+            example1_ru="Они решили отменить поездку.",
+            example2_en=(
+                "We had to call off the afternoon call because of a service outage."
+            ),
+            example2_ru=("Нам пришлось отменить дневной созвон из-за сбоя сервиса."),
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "align on": (
+        _LexiconSense(
+            sense_key="align_on_agree",
+            study_form="to align on",
+            ipa="[tu \u0259\u02c8la\u026an \u0251n]",
+            translation_ru="согласовать, прийти к единому мнению",
+            gloss="договориться \u043e едином подходе, плане или сроках",
+            example1_en="We need to align on the plan.",
+            example1_ru="Нам нужно согласовать план.",
+            example2_en=(
+                "Let's align on the release timeline during tomorrow's meeting."
+            ),
+            example2_ru=("Давайте согласуем сроки релиза на завтрашней встрече."),
+            priority=Priority.P1,
+            cefr=CefrLevel.B2,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "escalate": (
+        _LexiconSense(
+            sense_key="escalate_issue",
+            study_form="to escalate",
+            ipa="[tu \u02c8\u025bsk\u0259\u02ccle\u026at]",
+            translation_ru="эскалировать, передать на уровень выше",
+            gloss="передать сложную проблему руководству или профильной команде",
+            example1_en="Should we escalate this issue?",
+            example1_ru="Нам стоит передать этот вопрос выше?",
+            example2_en=(
+                "If the vendor misses the deadline, escalate the blocker right away."
+            ),
+            example2_ru=("Если подрядчик сорвёт срок, сразу эскалируй блокер."),
+            priority=Priority.P2,
+            cefr=CefrLevel.B2,
+            part_of_speech=PartOfSpeech.VERB,
+        ),
+    ),
+    "flag an issue": (
+        _LexiconSense(
+            sense_key="flag_an_issue",
+            study_form="to flag an issue",
+            ipa="[tu fl\u00e6\u0261 \u0259n \u02c8\u026a\u0283u]",
+            translation_ru="подсветить проблему, обратить внимание",
+            gloss="вовремя отметить риск, ошибку или блокер для команды",
+            example1_en="Thanks for flagging this issue early.",
+            example1_ru="Спасибо, что рано подсветил эту проблему.",
+            example2_en=(
+                "Please flag an issue right away if you notice a delay in testing."
+            ),
+            example2_ru=(
+                "Пожалуйста, сразу отметь проблему, если заметишь задержку "
+                "в тестировании."
+            ),
+            priority=Priority.P1,
+            cefr=CefrLevel.B2,
+            part_of_speech=PartOfSpeech.EXPRESSION,
+        ),
+    ),
+    "circle back": (
+        _LexiconSense(
+            sense_key="circle_back",
+            study_form="to circle back",
+            ipa="[tu \u02c8s\u025crk\u0259l b\u00e6k]",
+            translation_ru="вернуться к вопросу позже",
+            gloss="отложить обсуждение детали и вернуться к ней позже",
+            example1_en="Let's circle back to that point.",
+            example1_ru="Давай вернёмся к этому пункту позже.",
+            example2_en=(
+                "I'll circle back with the updated numbers after the afternoon sync."
+            ),
+            example2_ru=(
+                "Я вернусь \u0441 обновлёнными цифрами после дневного созвона."
+            ),
+            priority=Priority.P1,
+            cefr=CefrLevel.B2,
+            part_of_speech=PartOfSpeech.PHRASAL_VERB,
+        ),
+    ),
+    "forsooth": (
+        _LexiconSense(
+            sense_key="forsooth_archaic",
+            study_form="forsooth",
+            ipa="[f\u0254r\u02c8su\u03b8]",
+            translation_ru="воистину, право же",
+            gloss="устаревшее книжное наречие, встречающееся в старых текстах",
+            example1_en="Forsooth, that was a strange reply.",
+            example1_ru="Воистину, это был странный ответ.",
+            example2_en="Forsooth, nobody talks like that in a modern office.",
+            example2_ru="Право же, в современном офисе так не говорят.",
+            priority=Priority.P4,
+            cefr=CefrLevel.C2,
+            part_of_speech=PartOfSpeech.ADVERB,
+            explanation=(
+                "Устаревшее книжное слово, не используемое в современной "
+                "устной и деловой речи."
+            ),
+        ),
+    ),
+    "whence": (
+        _LexiconSense(
+            sense_key="whence_archaic",
+            study_form="whence",
+            ipa="[w\u025bns]",
+            translation_ru="откуда, из какого места",
+            gloss="устаревшее книжное слово \u0441\u043e значением «откуда»",
+            example1_en="He returned to the town whence he came.",
+            example1_ru="Он вернулся в город, откуда был родом.",
+            example2_en=(
+                "Modern speakers say where from instead of whence in daily calls."
+            ),
+            example2_ru=(
+                "\u0412 современной речи вместо whence обычно говорят where from."
+            ),
+            priority=Priority.P4,
+            cefr=CefrLevel.C2,
+            part_of_speech=PartOfSpeech.ADVERB,
+            explanation=(
+                "Устаревшее книжное слово; в живой речи используется where ... from."
+            ),
+        ),
+    ),
+    "methinks": (
+        _LexiconSense(
+            sense_key="methinks_archaic",
+            study_form="methinks",
+            ipa="[m\u026a\u02c8\u03b8\u026a\u014bks]",
+            translation_ru="мне кажется, сдаётся мне",
+            gloss="устаревшее книжное выражение вместо I think",
+            example1_en="Methinks the plan needs another check.",
+            example1_ru="Сдаётся мне, план нужно проверить ещё раз.",
+            example2_en=(
+                "People only use methinks playfully instead of I think today."
+            ),
+            example2_ru=(
+                "Сегодня слово methinks употребляют только в шутку вместо I think."
+            ),
+            priority=Priority.P4,
+            cefr=CefrLevel.C2,
+            part_of_speech=PartOfSpeech.EXPRESSION,
+            explanation=(
+                "Устаревшее книжное выражение; в реальном общении используется I think."
+            ),
+        ),
+    ),
+    "i wish i could drive": (
+        _LexiconSense(
+            sense_key="wish_could_regret",
+            study_form="I wish I could\u2026",
+            ipa="[a\u026a w\u026a\u0283 a\u026a k\u028ad]",
+            translation_ru="жаль, что я не могу\u2026",
+            gloss="выражение сожаления \u043e недоступной сейчас возможности",
+            example1_en="I wish I could drive.",
+            example1_ru="Жаль, что я не умею водить.",
+            example2_en="I wish I could speak English more confidently.",
+            example2_ru="Хотелось бы говорить по-английски увереннее.",
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.GRAMMAR,
+            grammar_rule=(
+                "Шаблон выражает сожаление \u043e недоступной сейчас или в будущем "
+                "возможности; после could используется базовая форма глагола."
+            ),
+        ),
+    ),
 }
 
 _KNOWN_VOCAB_CLAUSES: dict[str, tuple[str, str]] = {
@@ -1462,21 +2031,62 @@ _KNOWN_VOCAB_CLAUSES: dict[str, tuple[str, str]] = {
     "colleague": ("with a colleague", "\u0441 коллегой"),
 }
 
-_PHRASAL_PARTICLES = frozenset({
-    "up",
-    "out",
-    "off",
-    "in",
-    "on",
-    "down",
-    "away",
-    "back",
-    "over",
-    "through",
-    "around",
-    "along",
-})
-_ADJ_SUFFIXES = ("able", "ible", "ous", "ful", "less", "ive", "ic")
+_DEFAULT_P4_EXPLANATION = (
+    "Это выражение относится к приоритету P4 (низкая практическая польза "
+    "для повседневной речи, созвонов и поездок) и требует подтверждения."
+)
+_IRREGULAR_FORM_IPA: dict[str, str] = {
+    "sought": "[s\u0254t]",
+    "bought": "[b\u0254t]",
+    "brought": "[br\u0254t]",
+    "caught": "[k\u0254t]",
+    "taught": "[t\u0254t]",
+    "thought": "[\u03b8\u0254t]",
+    "chose": "[t\u0283o\u028az]",
+    "chosen": "[\u02c8t\u0283o\u028az\u0259n]",
+    "spoke": "[spo\u028ak]",
+    "spoken": "[\u02c8spo\u028ak\u0259n]",
+    "took": "[t\u028ak]",
+    "taken": "[\u02c8te\u026ak\u0259n]",
+    "wrote": "[ro\u028at]",
+    "written": "[\u02c8r\u026at\u0259n]",
+    "ran": "[r\u00e6n]",
+    "went": "[w\u025bnt]",
+    "gone": "[\u0261\u0254n]",
+    "saw": "[s\u0254]",
+    "seen": "[sin]",
+    "knew": "[nu]",
+    "known": "[no\u028an]",
+    "gave": "[\u0261e\u026av]",
+    "given": "[\u02c8\u0261\u026av\u0259n]",
+    "found": "[fa\u028and]",
+    "kept": "[k\u025bpt]",
+    "held": "[h\u025bld]",
+    "felt": "[f\u025blt]",
+    "left": "[l\u025bft]",
+    "met": "[m\u025bt]",
+    "sent": "[s\u025bnt]",
+    "spent": "[sp\u025bnt]",
+    "built": "[b\u026alt]",
+    "paid": "[pe\u026ad]",
+    "sold": "[so\u028ald]",
+    "told": "[to\u028ald]",
+    "understood": "[\u02cc\u028cnd\u0259r\u02c8st\u028ad]",
+    "broke": "[bro\u028ak]",
+    "broken": "[\u02c8bro\u028ak\u0259n]",
+    "fell": "[f\u025bl]",
+    "fallen": "[\u02c8f\u0254l\u0259n]",
+    "forgot": "[f\u0259r\u02c8\u0261\u0251t]",
+    "forgotten": "[f\u0259r\u02c8\u0261\u0251t\u0259n]",
+    "began": "[b\u026a\u02c8\u0261\u00e6n]",
+    "begun": "[b\u026a\u02c8\u0261\u028cn]",
+    "drew": "[dru]",
+    "drawn": "[dr\u0254n]",
+    "grew": "[\u0261ru]",
+    "grown": "[\u0261ro\u028an]",
+    "threw": "[\u03b8ru]",
+    "thrown": "[\u03b8ro\u028an]",
+}
 
 
 def _apply_typo_correction(raw_cleaned: str) -> tuple[str, tuple[str, str] | None]:
@@ -1491,7 +2101,7 @@ def _apply_typo_correction(raw_cleaned: str) -> tuple[str, tuple[str, str] | Non
     for token in tokens:
         low_tok = token.lower()
         if low_tok in TYPO_CORRECTIONS:
-            fixed_tokens.append(_match_case(token, TYPO_CORRECTIONS[low_tok]))
+            fixed_tokens.append(match_case(token, TYPO_CORRECTIONS[low_tok]))
             changed = True
         else:
             fixed_tokens.append(token)
@@ -1567,76 +2177,6 @@ def _disambiguate_sense(
     return None
 
 
-def _infer_pos(expr: str, explicit_pos: PartOfSpeech | None) -> PartOfSpeech:
-    if explicit_pos is not None:
-        return explicit_pos
-    lower = expr.lower()
-    words = lower.split()
-    if "\u2026" in expr or "..." in expr:
-        return PartOfSpeech.GRAMMAR
-    if lower.startswith("to "):
-        is_phrasal = len(words) >= _MIN_PHRASAL_LEN and words[-1] in _PHRASAL_PARTICLES
-        return PartOfSpeech.PHRASAL_VERB if is_phrasal else PartOfSpeech.VERB
-    if (len(words) == _GLOSS_PARTS_COUNT and words[1] in _PHRASAL_PARTICLES) or len(
-        words
-    ) > 1:
-        is_phrasal = len(words) == _GLOSS_PARTS_COUNT and words[1] in _PHRASAL_PARTICLES
-        return PartOfSpeech.PHRASAL_VERB if is_phrasal else PartOfSpeech.EXPRESSION
-    if lower.endswith("ly"):
-        return PartOfSpeech.ADVERB
-    return (
-        PartOfSpeech.ADJECTIVE if lower.endswith(_ADJ_SUFFIXES) else PartOfSpeech.NOUN
-    )
-
-
-def _format_synthetic_study_form(expr: str, pos: PartOfSpeech) -> str:
-    lower = expr.lower()
-    if pos == PartOfSpeech.VERB and not lower.startswith("to "):
-        return f"to {expr}"
-    if pos == PartOfSpeech.NOUN:
-        first_word = lower.split()[0]
-        if first_word in {"a", "an", "the"}:
-            return expr
-        article = "an" if first_word[:1] in {"a", "e", "i", "o", "u"} else "a"
-        return f"{article} {expr}"
-    return expr
-
-
-def _synthesize_entry(
-    expr_us: str, sense_key: str | None, explicit_pos: PartOfSpeech | None
-) -> _LexiconSense:
-    pos = _infer_pos(expr_us, explicit_pos)
-    study_form = _format_synthetic_study_form(expr_us, pos)
-    resolved_sense = (
-        sense_key.strip() if sense_key is not None and sense_key.strip() else "general"
-    )
-    priority = Priority.P4 if "p4" in resolved_sense.lower() else Priority.P2
-    cefr = CefrLevel.C2 if priority == Priority.P4 else CefrLevel.B1
-
-    plain_ipa = re.sub(r"[^a-z\s-]", "", study_form.lower()).strip() or "word"
-    base_phrase = expr_us.strip()
-    explanation = (
-        "Выражение помечено как малоприменимое (P4) и требует подтверждения."
-        if priority == Priority.P4
-        else ""
-    )
-    return _LexiconSense(
-        sense_key=resolved_sense,
-        study_form=study_form,
-        ipa=f"[{plain_ipa}]",
-        translation_ru=f"значение «{base_phrase}»",
-        gloss=f"учебное значение для {base_phrase}",
-        example1_en=f"We often use {base_phrase} in daily speech.",
-        example1_ru=f"Мы часто используем «{base_phrase}» в разговорной речи.",
-        example2_en=f"Try to apply {base_phrase} naturally in a work conversation.",
-        example2_ru=f"Попробуй естественно применить «{base_phrase}» в разговоре.",
-        priority=priority,
-        cefr=cefr,
-        part_of_speech=pos,
-        explanation=explanation,
-    )
-
-
 def _weave_known_vocabulary(
     example2_en: str, example2_ru: str, study_form: str, known_vocabulary: Sequence[str]
 ) -> tuple[str, str]:
@@ -1677,37 +2217,22 @@ def _weave_known_vocabulary(
     return (f"{en_base} {en_clause}.", f"{ru_base} {ru_clause}.")
 
 
-def _build_irregular_form_practice(inflected: str) -> _LexiconSense:
-    base_form = IRREGULAR_VERB_FORMS[inflected.lower()]
-    ipa_map = {
-        "sought": "[s\u0254t]",
-        "bought": "[b\u0254t]",
-        "brought": "[br\u0254t]",
-        "caught": "[k\u0254t]",
-        "taught": "[t\u0254t]",
-        "thought": "[\u03b8\u0254t]",
-        "chose": "[t\u0283o\u028az]",
-        "chosen": "[\u02c8t\u0283o\u028az\u0259n]",
-        "spoke": "[spo\u028ak]",
-        "spoken": "[\u02c8spo\u028ak\u0259n]",
-        "took": "[t\u028ak]",
-        "taken": "[\u02c8te\u026ak\u0259n]",
-        "wrote": "[ro\u028at]",
-        "written": "[\u02c8r\u026at\u0259n]",
-    }
-    ipa = ipa_map.get(inflected.lower(), f"[{inflected.lower()}]")
+def _build_irregular_form_practice(inflected: str) -> _LexiconSense | None:
+    lowered = inflected.lower()
+    ipa = _IRREGULAR_FORM_IPA.get(lowered)
+    if ipa is None:
+        return None
+    base_form = IRREGULAR_VERB_FORMS[lowered]
     return _LexiconSense(
         sense_key="form_practice",
-        study_form=inflected.lower(),
+        study_form=lowered,
         ipa=ipa,
         translation_ru=f"прошедшая форма \u043e\u0442 {base_form}",
-        gloss=f"отдельная тренировка формы {inflected.lower()} глагола {base_form}",
-        example1_en=f"Yesterday they {inflected.lower()} a better solution.",
-        example1_ru=f"Вчера они применили форму {inflected.lower()} в разговоре.",
-        example2_en=f"We remembered to use {inflected.lower()} during the call.",
-        example2_ru=(
-            f"\u041d\u0430 созвоне мы уверенно использовали форму {inflected.lower()}."
-        ),
+        gloss=f"отдельная тренировка формы {lowered} глагола {base_form}",
+        example1_en=f"Yesterday they {lowered} a better solution.",
+        example1_ru=f"Вчера они применили форму {lowered} в разговоре.",
+        example2_en=f"We remembered to use {lowered} during the call.",
+        example2_ru=f"\u041d\u0430 созвоне мы уверенно использовали форму {lowered}.",
         priority=Priority.P2,
         cefr=CefrLevel.B1,
         part_of_speech=PartOfSpeech.VERB,
@@ -1736,10 +2261,7 @@ def _resolve_sense_for_request(
 
     lex_key = _lookup_lexicon_key(resolved_expr, request.part_of_speech)
     if lex_key is None:
-        return (
-            _synthesize_entry(resolved_expr, request.sense_key, request.part_of_speech),
-            (),
-        )
+        return (None, ())
 
     senses = _LEXICON[lex_key]
     chosen = _disambiguate_sense(senses, request.sense_key, sanitized_ctx)
@@ -1772,31 +2294,35 @@ def _sanitize_preferred_examples(
     return tuple(sanitized)
 
 
-def _build_payload_with_alternatives(
-    chosen_sense: _LexiconSense,
+@dataclass(frozen=True, slots=True)
+class _PreparedContextInfo:
+    expr_us: str
+    british_variant: str | None
+    typo_correction: tuple[str, str] | None
+    sanitized_ctx: EncounterContext | None
+
+
+def _build_payload_fields(
+    base: CardPayload | _LexiconSense,
+    *,
+    study_form: str,
     preferred_examples: Sequence[tuple[str, str]],
     known_vocabulary: Sequence[str],
 ) -> tuple[CardPayload, tuple[tuple[str, str], ...]]:
     sanitized = _sanitize_preferred_examples(preferred_examples)
     if not sanitized:
-        ex1_en, ex1_ru = chosen_sense.example1_en, chosen_sense.example1_ru
+        ex1_en, ex1_ru = base.example1_en, base.example1_ru
         ex2_en, ex2_ru = _weave_known_vocabulary(
-            chosen_sense.example2_en,
-            chosen_sense.example2_ru,
-            chosen_sense.study_form,
-            known_vocabulary,
+            base.example2_en, base.example2_ru, study_form, known_vocabulary
         )
         alt_examples: tuple[tuple[str, str], ...] = ()
     elif len(sanitized) == 1:
         ex1_en, ex1_ru = sanitized[0]
         ex2_en, ex2_ru = _weave_known_vocabulary(
-            chosen_sense.example2_en,
-            chosen_sense.example2_ru,
-            chosen_sense.study_form,
-            known_vocabulary,
+            base.example2_en, base.example2_ru, study_form, known_vocabulary
         )
         if (ex2_en, ex2_ru) == (ex1_en, ex1_ru):
-            ex2_en, ex2_ru = chosen_sense.example1_en, chosen_sense.example1_ru
+            ex2_en, ex2_ru = base.example1_en, base.example1_ru
         alt_examples = ()
     else:
         ex1_en, ex1_ru = sanitized[0]
@@ -1804,15 +2330,160 @@ def _build_payload_with_alternatives(
         alt_examples = sanitized[2:]
 
     payload = CardPayload(
-        study_form=chosen_sense.study_form,
-        ipa=chosen_sense.ipa,
-        translation_ru=chosen_sense.translation_ru,
+        study_form=study_form,
+        ipa=base.ipa,
+        translation_ru=base.translation_ru,
         example1_en=ex1_en,
         example1_ru=ex1_ru,
         example2_en=ex2_en,
         example2_ru=ex2_ru,
     )
     return (payload, alt_examples)
+
+
+def _prepare_supplied_card(
+    request: CardDraftRequest,
+    supplied: SuppliedCardDraft,
+    draft_ctx: _PreparedContextInfo,
+    *,
+    known_vocabulary: Sequence[str],
+) -> PreparedCardResult:
+    raw_errors = validate_card_payload(supplied.payload)
+    if raw_errors:
+        return PreparedCardResult(
+            status=PreparationStatus.FAILED,
+            typo_correction=draft_ctx.typo_correction,
+            error_reason="; ".join(raw_errors),
+        )
+
+    form_cleaned = " ".join(supplied.payload.study_form.split())
+    form_corrected, form_typo = _apply_typo_correction(form_cleaned)
+    form_us, form_british = normalize_spelling_us(form_corrected)
+    final_typo = draft_ctx.typo_correction or form_typo
+    final_british = (
+        supplied.linguistics.british_variant
+        or form_british
+        or draft_ctx.british_variant
+    )
+
+    ling = supplied.linguistics
+    unit_key = canonicalize_unit_key(form_us, ling.part_of_speech, ling.sense_key)
+    if ling.priority is Priority.P4 and not request.confirm_p4:
+        return PreparedCardResult(
+            status=PreparationStatus.NEEDS_P4_CONFIRMATION,
+            unit_key=unit_key,
+            typo_correction=final_typo,
+            p4_explanation=ling.explanation or _DEFAULT_P4_EXPLANATION,
+        )
+
+    payload, alt_examples = _build_payload_fields(
+        supplied.payload,
+        study_form=form_us,
+        preferred_examples=request.preferred_examples,
+        known_vocabulary=known_vocabulary,
+    )
+    validation_errors = validate_card_payload(payload)
+    if validation_errors:
+        return PreparedCardResult(
+            status=PreparationStatus.FAILED,
+            typo_correction=final_typo,
+            error_reason="; ".join(validation_errors),
+        )
+
+    final_ling = (
+        replace(ling, british_variant=final_british)
+        if ling.british_variant != final_british
+        else ling
+    )
+    return PreparedCardResult(
+        status=PreparationStatus.READY,
+        payload=payload,
+        metadata=CardMetadata(
+            linguistics=final_ling,
+            context=draft_ctx.sanitized_ctx,
+            alternative_examples=alt_examples,
+        ),
+        unit_key=unit_key,
+        typo_correction=final_typo,
+    )
+
+
+def _prepare_from_lexicon(
+    request: CardDraftRequest,
+    draft_ctx: _PreparedContextInfo,
+    *,
+    known_vocabulary: Sequence[str],
+) -> PreparedCardResult:
+    chosen_sense, options = _resolve_sense_for_request(
+        draft_ctx.expr_us, request, draft_ctx.sanitized_ctx
+    )
+    if chosen_sense is None:
+        if options:
+            return PreparedCardResult(
+                status=PreparationStatus.NEEDS_CLARIFICATION,
+                typo_correction=draft_ctx.typo_correction,
+                sense_options=options,
+            )
+        return PreparedCardResult(
+            status=PreparationStatus.FAILED,
+            typo_correction=draft_ctx.typo_correction,
+            error_reason=(
+                "Нет готового учебного материала (американская IPA, перевод и два "
+                f"примера) для выражения «{draft_ctx.expr_us}». Передайте "
+                "подготовленную карточку."
+            ),
+        )
+
+    unit_key = canonicalize_unit_key(
+        chosen_sense.study_form, chosen_sense.part_of_speech, chosen_sense.sense_key
+    )
+    if chosen_sense.priority == Priority.P4 and not request.confirm_p4:
+        return PreparedCardResult(
+            status=PreparationStatus.NEEDS_P4_CONFIRMATION,
+            unit_key=unit_key,
+            typo_correction=draft_ctx.typo_correction,
+            p4_explanation=chosen_sense.explanation or _DEFAULT_P4_EXPLANATION,
+        )
+
+    payload, alt_examples = _build_payload_fields(
+        chosen_sense,
+        study_form=chosen_sense.study_form,
+        preferred_examples=request.preferred_examples,
+        known_vocabulary=known_vocabulary,
+    )
+    validation_errors = validate_card_payload(payload)
+    if validation_errors:
+        return PreparedCardResult(
+            status=PreparationStatus.FAILED,
+            typo_correction=draft_ctx.typo_correction,
+            error_reason="; ".join(validation_errors),
+        )
+
+    linguistics = CardLinguistics(
+        priority=chosen_sense.priority,
+        cefr=chosen_sense.cefr,
+        part_of_speech=chosen_sense.part_of_speech,
+        sense_key=chosen_sense.sense_key,
+        sense_gloss=chosen_sense.gloss,
+        frequency_note=chosen_sense.frequency_note,
+        explanation=chosen_sense.explanation,
+        grammar_rule=chosen_sense.grammar_rule,
+        synonyms=chosen_sense.synonyms,
+        antonyms=chosen_sense.antonyms,
+        common_mistakes=chosen_sense.common_mistakes,
+        british_variant=draft_ctx.british_variant,
+    )
+    return PreparedCardResult(
+        status=PreparationStatus.READY,
+        payload=payload,
+        metadata=CardMetadata(
+            linguistics=linguistics,
+            context=draft_ctx.sanitized_ctx,
+            alternative_examples=alt_examples,
+        ),
+        unit_key=unit_key,
+        typo_correction=draft_ctx.typo_correction,
+    )
 
 
 def prepare_study_card(
@@ -1840,65 +2511,18 @@ def prepare_study_card(
             request.context.topic, request.context.phrase, request.context.chat_id
         )
 
-    chosen_sense, options = _resolve_sense_for_request(expr_us, request, sanitized_ctx)
-    if chosen_sense is None:
-        return PreparedCardResult(
-            status=PreparationStatus.NEEDS_CLARIFICATION,
-            typo_correction=typo_correction,
-            sense_options=options,
-        )
-
-    unit_key = canonicalize_unit_key(
-        chosen_sense.study_form, chosen_sense.part_of_speech, chosen_sense.sense_key
-    )
-    if chosen_sense.priority == Priority.P4 and not request.confirm_p4:
-        explanation = chosen_sense.explanation or (
-            "Это выражение относится к приоритету P4 (низкая практическая польза "
-            "для повседневной речи, созвонов и поездок) и требует подтверждения."
-        )
-        return PreparedCardResult(
-            status=PreparationStatus.NEEDS_P4_CONFIRMATION,
-            unit_key=unit_key,
-            typo_correction=typo_correction,
-            p4_explanation=explanation,
-        )
-
-    payload, alt_examples = _build_payload_with_alternatives(
-        chosen_sense, request.preferred_examples, known_vocabulary
-    )
-    validation_errors = validate_card_payload(payload)
-    if validation_errors:
-        return PreparedCardResult(
-            status=PreparationStatus.FAILED,
-            typo_correction=typo_correction,
-            error_reason="; ".join(validation_errors),
-        )
-
-    linguistics = CardLinguistics(
-        priority=chosen_sense.priority,
-        cefr=chosen_sense.cefr,
-        part_of_speech=chosen_sense.part_of_speech,
-        sense_key=chosen_sense.sense_key,
-        sense_gloss=chosen_sense.gloss,
-        frequency_note=chosen_sense.frequency_note,
-        explanation=chosen_sense.explanation,
-        grammar_rule=chosen_sense.grammar_rule,
-        synonyms=chosen_sense.synonyms,
-        antonyms=chosen_sense.antonyms,
-        common_mistakes=chosen_sense.common_mistakes,
+    draft_ctx = _PreparedContextInfo(
+        expr_us=expr_us,
         british_variant=british_variant,
-    )
-    return PreparedCardResult(
-        status=PreparationStatus.READY,
-        payload=payload,
-        metadata=CardMetadata(
-            linguistics=linguistics,
-            context=sanitized_ctx,
-            alternative_examples=alt_examples,
-        ),
-        unit_key=unit_key,
         typo_correction=typo_correction,
+        sanitized_ctx=sanitized_ctx,
     )
+    if request.supplied_card is not None:
+        return _prepare_supplied_card(
+            request, request.supplied_card, draft_ctx, known_vocabulary=known_vocabulary
+        )
+
+    return _prepare_from_lexicon(request, draft_ctx, known_vocabulary=known_vocabulary)
 
 
 # ---------------------------------------------------------------------------
@@ -1918,113 +2542,9 @@ class MatchResult:
     review_suggestion: str = ""
 
 
-_RU_STOPWORDS = frozenset({
-    "как",
-    "для",
-    "при",
-    "под",
-    "над",
-    "или",
-    "что",
-    "это",
-    "быть",
-    "кем",
-    "чем",
-    "кемто",
-    "чемто",
-    "себя",
-    "свой",
-    "очень",
-    "ещё",
-    "еще",
-    "раз",
-})
-
-_RU_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
-    frozenset({"отлож", "отклад", "перенес"}),
-    frozenset({"выясн", "разобр", "поня", "реш"}),
-    frozenset({"недост", "минус", "изъян"}),
-    frozenset({"справедл", "честн"}),
-    frozenset({"светл", "белокур"}),
-    frozenset({"забр", "заех", "подвез"}),
-    frozenset({"успеш", "удачн", "слож", "получ"}),
-    frozenset({"управ", "руковод", "вест"}),
-    frozenset({"оплат", "погас", "закры"}),
-    frozenset({"урегул", "разреш", "улад"}),
-    frozenset({"презент", "предлож", "представ"}),
-    frozenset({"провер", "перепровер", "осмотр", "свер"}),
-    frozenset({"высел", "выех", "съех"}),
-    frozenset({"взим", "спис", "плат", "\u0441\u0431\u043e\u0440", "деньг"}),
-    frozenset({"заряд", "аккумулятор", "батар"}),
-    frozenset({"обвин", "предъяв"}),
-    frozenset({"цвет", "оттен", "окрас"}),
-    frozenset({"иск", "поиск", "стрем", "обрат"}),
-)
-
-_PLACEHOLDER_TRANSLATIONS = frozenset({"", "-", "...", "???", "todo", "tbd"})
 _TENSE_LABEL_RE = re.compile(
     r"\b(?:past|present|future|conditional|subjunctive|tense)\b", re.IGNORECASE
 )
-
-
-def _ru_stem(word: str) -> str:
-    norm = word.lower().replace("\u0451", "\u0435")
-    if len(norm) >= _LONG_WORD_LEN:
-        return norm[:_MEDIUM_WORD_LEN]
-    if len(norm) >= _MEDIUM_WORD_LEN:
-        return norm[:_MIN_STEM_PREFIX]
-    return norm
-
-
-def _ru_tokens(text: str) -> set[str]:
-    lowered = text.lower().replace("\u0451", "\u0435")
-    tokens: set[str] = set()
-    for match in re.finditer(rf"[{_CYR_LOWER}]+", lowered):
-        word = match.group(0)
-        if len(word) < _MIN_WORD_LEN or word in _RU_STOPWORDS:
-            continue
-        tokens.add(_ru_stem(word))
-    return tokens
-
-
-def _tokens_match(tok_a: str, tok_b: str) -> bool:
-    if tok_a == tok_b:
-        return True
-    if (
-        tok_a[:_MIN_STEM_PREFIX] == tok_b[:_MIN_STEM_PREFIX]
-        and min(len(tok_a), len(tok_b)) >= _MIN_STEM_PREFIX
-    ):
-        return True
-    for group in _RU_SYNONYM_GROUPS:
-        a_in = any(tok_a.startswith(stem) or stem.startswith(tok_a) for stem in group)
-        b_in = any(tok_b.startswith(stem) or stem.startswith(tok_b) for stem in group)
-        if a_in and b_in:
-            return True
-    return False
-
-
-def _overlap_stats(existing_ru: str, candidate_ru: str) -> tuple[int, int]:
-    ex_tokens = _ru_tokens(existing_ru)
-    cand_tokens = _ru_tokens(candidate_ru)
-    if not ex_tokens or not cand_tokens:
-        return (0, len(ex_tokens))
-    matched = sum(
-        1
-        for ex_tok in ex_tokens
-        if any(_tokens_match(ex_tok, cand_tok) for cand_tok in cand_tokens)
-    )
-    return (matched, len(ex_tokens))
-
-
-def _infer_existing_pos_hint(study_form: str) -> str:
-    lower = " ".join(study_form.split()).lower()
-    if "\u2026" in lower or "..." in lower:
-        return "grammar"
-    if lower.startswith("to "):
-        return "verb"
-    if lower.startswith(("a ", "an ")):
-        return "noun"
-    return "unknown"
 
 
 def _forms_compatible_and_match(
@@ -2034,7 +2554,7 @@ def _forms_compatible_and_match(
     *,
     is_form_practice: bool,
 ) -> bool:
-    hint = _infer_existing_pos_hint(existing_form)
+    hint = infer_pos_hint(existing_form)
     if hint == "verb" and candidate_pos not in {
         PartOfSpeech.VERB,
         PartOfSpeech.PHRASAL_VERB,
@@ -2073,21 +2593,6 @@ def _has_quality_examples(card: ReWordCard) -> bool:
     if len(p.example1_en.split()) < _MIN_WEAK_EXAMPLE_WORDS:
         return False
     return p.example1_en.strip().lower() != p.study_form.strip().lower()
-
-
-def _is_bad_translation(translation_ru: str) -> bool:
-    return translation_ru.strip().lower() in _PLACEHOLDER_TRANSLATIONS
-
-
-def _deduplicate_vocabulary(vocabulary: Sequence[ReWordCard]) -> tuple[ReWordCard, ...]:
-    seen_ids: set[str] = set()
-    unique: list[ReWordCard] = []
-    for card in vocabulary:
-        if card.reword_id in seen_ids:
-            continue
-        seen_ids.add(card.reword_id)
-        unique.append(card)
-    return tuple(unique)
 
 
 def _match_in_queue(
@@ -2138,7 +2643,9 @@ def _match_in_exports(
                     cand_ling.part_of_speech,
                     is_form_practice=is_form_practice,
                 )
-                matched_toks, total_toks = _overlap_stats(item.translation_ru, cand_ru)
+                matched_toks, total_toks = ru_overlap_stats(
+                    item.translation_ru, cand_ru
+                )
                 is_unit_match = (
                     forms_ok
                     and total_toks > 0
@@ -2220,7 +2727,7 @@ def _evaluate_bad_or_polysemous(
     card: ReWordCard, requested_form: str, cand_ru: str, *, is_builtin: bool
 ) -> MatchResult | None:
     existing_tr = card.payload.translation_ru
-    if _is_bad_translation(existing_tr):
+    if is_placeholder_translation(existing_tr):
         if is_builtin:
             return _make_vocab_result(
                 MatchDisposition.BUILT_IN_UNSUITABLE, card, requested_form
@@ -2236,7 +2743,7 @@ def _evaluate_bad_or_polysemous(
 
     parts = [p.strip() for p in existing_tr.split(";") if p.strip()]
     if len(parts) >= _MIN_POLYSEMOUS_PARTS:
-        part_matches = [_overlap_stats(part, cand_ru)[0] > 0 for part in parts]
+        part_matches = [ru_overlap_stats(part, cand_ru)[0] > 0 for part in parts]
         if any(part_matches) and not all(part_matches):
             return _make_vocab_result(
                 MatchDisposition.POLYSEMOUS_PARTIAL,
@@ -2278,7 +2785,7 @@ def _evaluate_vocab_card(
     if special_case is not None:
         return special_case
 
-    matched_toks, total_toks = _overlap_stats(existing_tr, cand_ru)
+    matched_toks, total_toks = ru_overlap_stats(existing_tr, cand_ru)
     if matched_toks == 0:
         return None
 
@@ -2339,7 +2846,7 @@ def find_matches(  # ruff: ignore[too-many-parameters]
         return export_match
 
     is_ignored = any(ign.unit_key == unit_key for ign in ignored)
-    unique_vocab = _deduplicate_vocabulary(vocabulary)
+    unique_vocab = deduplicate_reword_cards(vocabulary)
     best_match: MatchResult | None = None
     best_rank = _HIGH_VOCAB_RANK
 

@@ -38,6 +38,14 @@ class CardQueueState(StrEnum):
     REMOVED = auto()
 
 
+class ExportItemStatus(StrEnum):
+    PENDING = "pending"
+    CONFIRMED = "confirmed"
+    SKIPPED = "skipped"
+    SUPERSEDED_TO_REVIEW = "superseded_to_review"
+    RECONCILED_BY_SNAPSHOT = "reconciled_by_snapshot"
+
+
 class Severity(StrEnum):
     CRITICAL = auto()
     HIGH = auto()
@@ -216,6 +224,15 @@ class ExportRecord:
     csv_sha256: str
     _: KW_ONLY
     is_emergency: bool = False
+    item_statuses: tuple[tuple[str, ExportItemStatus], ...] = ()
+
+    def status_for_version(self, version_id: str) -> ExportItemStatus:
+        for vid, status in self.item_statuses:
+            if vid == version_id:
+                return status
+        if version_id in self.confirmed_version_ids:
+            return ExportItemStatus.CONFIRMED
+        return ExportItemStatus.PENDING
 
 
 @dataclass(frozen=True, slots=True)

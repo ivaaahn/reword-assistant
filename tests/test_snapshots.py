@@ -695,7 +695,7 @@ def test_issue15_reconcile_polysemous_match_and_example_edit_routing() -> None:
     }
 
 
-def test_issue15_removed_card_untouched_and_synonym_order_compatible() -> None:
+def test_issue15_removed_card_untouched_and_translation_diff_conflicts() -> None:
     meta = _metadata()
     p_syn = _payload("to sort out", translation_ru="понять, разобраться")
     c_syn = _queue_card(
@@ -720,8 +720,54 @@ def test_issue15_removed_card_untouched_and_synonym_order_compatible() -> None:
     )
 
     result = reconcile_queue_with_snapshot((c_syn, c_rem), (), snapshot, now=_T2)
-    assert result.matched_card_ids == ("c-syn",)
-    assert result.remaining_card_ids == ()
+    assert result.matched_card_ids == ()
+    assert result.remaining_card_ids == ("c-syn",)
+    assert result.conflicts == (
+        ReconcileConflict(
+            card_id="c-syn",
+            study_form="to sort out",
+            queued_version_id="vs1",
+            reword_id="rw-syn",
+            differences=("translation_ru",),
+        ),
+    )
     by_id = {c.card_id: c for c in result.updated_cards}
-    assert by_id["c-syn"].state is CardQueueState.IMPORTED
+    assert by_id["c-syn"].state is CardQueueState.QUEUED
     assert by_id["c-rem"].state is CardQueueState.REMOVED
+
+
+def test_f10_reconcile_surfaces_ipa_and_example_differences_as_conflict() -> None:
+    meta = _metadata()
+    queued_payload = _payload("to follow up on", translation_ru="вернуться к вопросу")
+    queued_card = _queue_card(
+        "c-f10",
+        (CardVersion("v-f10", 1, queued_payload, meta, _T0, "op-f10"),),
+        now=_T0,
+    )
+    snap_payload = replace(
+        queued_payload,
+        ipa="[t\u0259 \u02c8f\u0251lo\u028a \u028cp \u0251n]",
+        example1_en="Please follow up on this tomorrow.",
+    )
+    snapshot = _snapshot(
+        "snap-f10",
+        captured_at=_T2,
+        sha256="sha-f10",
+        cards=(_reword_card("rw-f10", snap_payload),),
+    )
+
+    result = reconcile_queue_with_snapshot((queued_card,), (), snapshot, now=_T2)
+    assert result.matched_card_ids == ()
+    assert result.old_version_matched_routed_to_review == ()
+    assert result.remaining_card_ids == ("c-f10",)
+    assert len(result.conflicts) == 1
+    assert result.conflicts[0] == ReconcileConflict(
+        card_id="c-f10",
+        study_form="to follow up on",
+        queued_version_id="v-f10",
+        reword_id="rw-f10",
+        differences=("ipa", "example1_en"),
+    )
+    assert "ipa" in result.conflicts[0].differences
+    assert "example1_en" in result.conflicts[0].differences
+    assert result.updated_cards[0].state is CardQueueState.QUEUED

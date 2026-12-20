@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from dataclasses import KW_ONLY, dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 from reword_assistant.csv_codec import (
@@ -40,12 +40,14 @@ from reword_assistant.models import (
     CsvSyncState,
     EncounterContext,
     ExportItem,
+    ExportItemStatus,
     ExportRecord,
     HistoryAction,
     HistoryEntry,
     IgnoredSense,
     MatchDisposition,
     PartOfSpeech,
+    Priority,
     QueueCard,
     ReviewDecisionStatus,
     ReviewFinding,
@@ -55,6 +57,8 @@ from reword_assistant.models import (
 )
 from reword_assistant.review_analytics import (
     DEFAULT_REVIEW_PAGE_SIZE,
+    MAX_REVIEW_PAGE_SIZE,
+    MIN_REVIEW_PAGE_SIZE,
     ActivityReport,
     RecommendationsReport,
     ReviewDecisionResult,
@@ -85,7 +89,9 @@ from reword_assistant.storage import (
     AmbiguousWorkspaceError,
     CsvWriteError,
     DriveBackend,
+    DriveResource,
     DriveUnavailableError,
+    OptimisticLockError,
     WorkspaceError,
     WorkspaceSetupResult,
     WorkspaceState,
@@ -93,10 +99,11 @@ from reword_assistant.storage import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
 CURRENT_QUEUE_EXPORT_ID = "current-queue"
+_MAX_OPTIMISTIC_RETRIES = 6
 _EXAMPLE_FIELDS: frozenset[str] = frozenset({
     "example1_en",
     "example1_ru",
@@ -106,12 +113,50 @@ _EXAMPLE_FIELDS: frozenset[str] = frozenset({
 _SINGLE_DISAMBIGUATION_COUNT = 2
 _MAX_DISAMBIGUATION_ITEMS = 5
 _TOP_RECOMMENDATIONS_COUNT = 5
-_REWORD_MENTION_RE = re.compile(r"(?:@reword-assistant|\breword\b)", re.IGNORECASE)
-_ADD_WITH_REWORD_RE = re.compile(
-    r"(?:добавь(?:те)?|добавить|закинь(?:те)?)\s+"
-    r"(?:в\s+reword\s*[:\u2014-]?\s*|[:\u2014-]?\s*)(?P<expr>.+)",
+_REWORD_MENTION_CHECK_RE = re.compile(
+    r"(?:@reword-assistant|\breword\b)", re.IGNORECASE
+)
+_LEADING_MENTION_RE = re.compile(r"^\s*@reword-assistant[\s,:\u2014-]*", re.IGNORECASE)
+_RU_NUMBER_WORDS: dict[str, int] = {
+    "одно": 1,
+    "один": 1,
+    "одна": 1,
+    "последнее": 1,
+    "два": 2,
+    "две": 2,
+    "три": 3,
+    "четыре": 4,
+    "пять": 5,
+    "шесть": 6,
+    "семь": 7,
+    "восемь": 8,
+    "девять": 9,
+    "десять": 10,
+}
+_DIALOGUE_LAST_RE = re.compile(
+    r"^\s*(?:закинь(?:те)?|добавь(?:те)?|добавить)\s+"
+    r"(?:в\s+reword\s*[:\u2014-]?\s*)?"
+    r"последн(?:и\u0435|их|\u0435\u0435|юю|ий)?\s+"
+    r"(?:(?P<count>\d+|одно|один|одна|два|две|три|четыре|пять|"
+    r"шесть|семь|восемь|девять|десять)\s+)?"
+    r"(?:слов[\u0430\u043e]?|выражени[яей]|фраз[ыу]?)"
+    r"(?:\s+из\s+диалога)?(?:\s+в\s+reword)?\s*[.!?]*$",
     re.IGNORECASE,
 )
+_DIALOGUE_ALL_RE = re.compile(
+    r"^\s*(?:закинь(?:те)?|добавь(?:те)?|добавить)\s+"
+    r"(?:в\s+reword\s*[:\u2014-]?\s*)?"
+    r"вс[её]\s+(?:слов[\u0430]?|выражени[яй]|фраз[ы]?)\s+из\s+диалога"
+    r"(?:\s+в\s+reword)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_ADD_WITH_REWORD_RE = re.compile(
+    r"^\s*(?:добавь(?:те)?|добавить|закинь(?:те)?)\s+"
+    r"(?:в\s+reword(?:\s*[:\u2014-]\s*|\s+|$)|[:\u2014-]\s*)?"
+    r"(?P<expr>.*?)\s*$",
+    re.IGNORECASE,
+)
+_TRAILING_IN_REWORD_RE = re.compile(r"(?:\s+|^)в\s+reword\s*[.!?]*$", re.IGNORECASE)
 _GENERIC_ADD_RE = re.compile(
     r"^\s*(?:добавь(?:те)?|добавить|закинь(?:те)?)\b(?:\s*[:\u2014-]?\s*(?P<expr>.+))?",
     re.IGNORECASE,
@@ -134,10 +179,23 @@ _DISCUSSION_RE = re.compile(
     r"^\s*(?:что\s+значит|объясни|разница|почему|как\s+(?:сказать|переводится))\b",
     re.IGNORECASE,
 )
-_CONFIRM_EXCEPT_RE = re.compile(
-    r"импортировал(?:\s+вс[её])?\s*,?\s*кроме\s*[:\u2014-]?\s*(?P<rest>.+)",
+_IMPORT_NEGATION_RE = re.compile(
+    r"(?:\bн\u0435\s+импортировал(?:\u0430|и)?\b|"
+    r"ещ[её]\s+не\s+импортировал(?:\u0430|и)?\b|"
+    r"пока\s+не\s+импортировал(?:\u0430|и)?\b|"
+    r"ничего\s+не\s+импортировал(?:\u0430|и)?\b)",
     re.IGNORECASE,
 )
+_IMPORT_PARTIAL_COUNT_RE = re.compile(
+    r"импортировал(?:\u0430|и)?\s+(?P<imported>\d+)\s+из\s+(?P<total>\d+)",
+    re.IGNORECASE,
+)
+_CONFIRM_EXCEPT_RE = re.compile(
+    r"импортировал(?:\u0430|и)?(?:\s+вс[её])?\s*,?\s*кроме\s*[:\u2014-]?\s*(?P<rest>.+)",
+    re.IGNORECASE,
+)
+_SKIP_SPLIT_RE = re.compile(r"\s*(?:[,;]+|\s+и\s+)\s*")
+_REVIEW_PAGE_SIZE_RE = re.compile(r"\bп\u043e\s+(?P<size>\d+)\b", re.IGNORECASE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +214,8 @@ class AssistantResponse:
     warnings: tuple[str, ...] = ()
     snapshot_age_days: int | None = None
     snapshot_refresh_reminder: bool = False
+    review_page: ReviewPage | None = None
+    routed_to_review: tuple[ReviewFinding, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,6 +263,7 @@ class ConfirmImportResponse:
     remaining_count: int
     disambiguation_options: tuple[tuple[str, str], ...] = ()
     routed_to_review: tuple[ReviewFinding, ...] = ()
+    unresolved_skips: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +273,7 @@ class EditCardResponse:
     response: AssistantResponse
     card: QueueCard
     diff_lines: tuple[str, ...]
+    routed_to_review: tuple[ReviewFinding, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,13 +311,34 @@ class _AddContext:
     active_snap_id: str | None
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _BatchAccumulator:
     working_cards: list[QueueCard]
     new_history: list[HistoryEntry]
     new_findings: list[ReviewFinding]
     new_payloads: list[CardPayload]
     outcomes: list[BatchItemOutcome]
+    has_repeat_updates: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _EvaluatedCandidate:
+    outcome_kind: Literal[
+        "added",
+        "repeated",
+        "non_queue_exact",
+        "vocab_stop",
+        "polysemous",
+        "ambiguous",
+        "unready",
+    ]
+    prepared: PreparedCardResult
+    candidate: _PreparedCandidate | None = None
+    match: MatchResult | None = None
+    card: QueueCard | None = None
+    updated_cards: tuple[QueueCard, ...] | None = None
+    history_entry: HistoryEntry | None = None
+    poly_finding: ReviewFinding | None = None
 
 
 def _resolve_now(now: datetime | None) -> datetime:
@@ -340,13 +423,50 @@ def _build_export_record(
     csv_sha256: str,
     now: datetime,
 ) -> ExportRecord:
+    items = _build_export_items(cards)
+    item_statuses = tuple((item.version_id, ExportItemStatus.PENDING) for item in items)
     return ExportRecord(
         export_id=f"exp-{len(exports) + 1}-{uuid4().hex[:8]}",
         created_at=now,
-        items=_build_export_items(cards),
+        items=items,
         confirmed_version_ids=frozenset(),
         csv_sha256=csv_sha256,
         is_emergency=False,
+        item_statuses=item_statuses,
+    )
+
+
+def _update_export_item_statuses(
+    export: ExportRecord,
+    updates: Mapping[str, ExportItemStatus],
+    *,
+    confirmed_additions: frozenset[str] = frozenset(),
+) -> ExportRecord:
+    if not updates and not confirmed_additions:
+        return export
+    existing_map: dict[str, ExportItemStatus] = dict(export.item_statuses)
+    for item in export.items:
+        if item.version_id not in existing_map:
+            existing_map[item.version_id] = (
+                ExportItemStatus.CONFIRMED
+                if item.version_id in export.confirmed_version_ids
+                else ExportItemStatus.PENDING
+            )
+    changed = False
+    for item in export.items:
+        if item.version_id in updates:
+            new_status = updates[item.version_id]
+            if existing_map.get(item.version_id) != new_status:
+                existing_map[item.version_id] = new_status
+                changed = True
+    new_confirmed = export.confirmed_version_ids | confirmed_additions
+    if not changed and new_confirmed == export.confirmed_version_ids:
+        return export
+    ordered_statuses = tuple(
+        (item.version_id, existing_map[item.version_id]) for item in export.items
+    )
+    return replace(
+        export, confirmed_version_ids=new_confirmed, item_statuses=ordered_statuses
     )
 
 
@@ -370,6 +490,18 @@ def _write_csv_or_mark_stale(
     try:
         link = backend.write_csv(csv_text, queue_revision=state.revision)
     except CsvWriteError as exc:
+        for _ in range(_MAX_OPTIMISTIC_RETRIES):
+            try:
+                latest = backend.load_state()
+            except WorkspaceError:
+                break
+            if latest.revision <= state.revision:
+                break
+            try:
+                link = backend.rebuild_csv()
+            except CsvWriteError:
+                continue
+            return link, False, ()
         warning = (
             f"Очередь сохранена, но файл ReWord.csv отстаёт ({exc}). "
             "Выполните «Пересобери CSV» или повторите запрос."
@@ -639,7 +771,7 @@ def _export_active_signature(
 ) -> frozenset[tuple[str, str]]:
     pairs: list[tuple[str, str]] = []
     for item in export.items:
-        if item.version_id in export.confirmed_version_ids:
+        if export.status_for_version(item.version_id) is not ExportItemStatus.PENDING:
             continue
         card = cards_by_id.get(item.card_id)
         if card is not None and card.state is CardQueueState.QUEUED:
@@ -706,7 +838,7 @@ def _build_disambiguation_options(
         [
             item
             for item in exp.items
-            if item.version_id not in exp.confirmed_version_ids
+            if exp.status_for_version(item.version_id) is ExportItemStatus.PENDING
             and (c := cards_by_id.get(item.card_id)) is not None
             and c.state is CardQueueState.QUEUED
         ]
@@ -743,13 +875,17 @@ def _build_disambiguation_options(
 def _build_live_queue_export(
     queued: Sequence[QueueCard], now: datetime
 ) -> ExportRecord:
+    items = _build_export_items(queued)
     return ExportRecord(
         export_id=CURRENT_QUEUE_EXPORT_ID,
         created_at=now,
-        items=_build_export_items(queued),
+        items=items,
         confirmed_version_ids=frozenset(),
         csv_sha256=compute_csv_sha256(_serialize_queued(queued)),
         is_emergency=False,
+        item_statuses=tuple(
+            (item.version_id, ExportItemStatus.PENDING) for item in items
+        ),
     )
 
 
@@ -958,7 +1094,7 @@ def _find_latest_undoable_entry(history: Sequence[HistoryEntry]) -> HistoryEntry
 
 
 def _strip_reword_mention(text: str) -> str:
-    return " ".join(_REWORD_MENTION_RE.sub("", text).split()).strip()
+    return " ".join(_LEADING_MENTION_RE.sub("", text).split()).strip()
 
 
 def _clean_extracted_expr(raw: str) -> str:
@@ -975,7 +1111,7 @@ def _latest_unconfirmed_export_item(
         for item in exp.items:
             if (
                 item.card_id == card_id
-                and item.version_id not in exp.confirmed_version_ids
+                and exp.status_for_version(item.version_id) is ExportItemStatus.PENDING
             ):
                 return item
     return None
@@ -1033,31 +1169,52 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         self.backend = backend
         self.chat_id = chat_id
         self.owner = owner
+        self._dialogue_turns: list[DialogueTurn] = []
+        self._last_review_offset = 0
+        self._last_review_filter: ReviewFilter | None = None
+
+    def record_dialogue_turn(self, turn: DialogueTurn) -> None:
+        self._dialogue_turns.append(turn)
+
+    @staticmethod
+    def _run_with_optimistic_retry[T](action: Callable[[], T]) -> T:
+        for attempt in range(_MAX_OPTIMISTIC_RETRIES - 1):
+            try:
+                return action()
+            except OptimisticLockError:
+                _ = attempt
+        return action()
 
     def setup(
         self, *, preferred_folder_id: str | None = None, now: datetime | None = None
     ) -> tuple[WorkspaceSetupResult, AssistantResponse]:
         ts = _resolve_now(now)
-        setup_res = self.backend.setup_workspace(
-            owner=self.owner, now=ts, preferred_folder_id=preferred_folder_id
-        )
-        state = self.backend.load_state()
-        has_setup_history = any(
-            entry.action is HistoryAction.SETUP for entry in state.history
-        )
-        wrote_state = bool(setup_res.created_resources)
-        if not has_setup_history:
-            entry = HistoryEntry(
-                operation_id=f"setup-{self.chat_id}-initial",
-                action=HistoryAction.SETUP,
-                timestamp=ts,
-                chat_id=self.chat_id,
-                summary="Первоначальная настройка рабочей области ReWord.",
+
+        def _attempt() -> tuple[WorkspaceSetupResult, WorkspaceState, bool]:
+            setup_res = self.backend.setup_workspace(
+                owner=self.owner, now=ts, preferred_folder_id=preferred_folder_id
             )
-            state = self.backend.commit_state(
-                replace(state, history=(*state.history, entry))
+            state = self.backend.load_state()
+            has_setup_history = any(
+                entry.action is HistoryAction.SETUP for entry in state.history
             )
-            wrote_state = True
+            wrote_state = bool(setup_res.created_resources)
+            if not has_setup_history:
+                entry = HistoryEntry(
+                    operation_id=f"setup-{self.chat_id}-initial",
+                    action=HistoryAction.SETUP,
+                    timestamp=ts,
+                    chat_id=self.chat_id,
+                    summary="Первоначальная настройка рабочей области ReWord.",
+                )
+                state = self.backend.commit_state(
+                    replace(state, history=(*state.history, entry)),
+                    expected_revision=state.revision,
+                )
+                wrote_state = True
+            return setup_res, state, wrote_state
+
+        setup_res, state, wrote_state = self._run_with_optimistic_retry(_attempt)
 
         q_size = _queue_size(state)
         csv_link = setup_res.settings.csv_link if setup_res.csv_verified else None
@@ -1241,6 +1398,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         text: str,
         *,
         other_services_present: bool = False,
+        dialogue_turns: Sequence[DialogueTurn] = (),
         now: datetime | None = None,
         operation_id: str | None = None,
     ) -> AssistantResponse:
@@ -1251,9 +1409,12 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 message="Напишите команду или выражение для разбора.", wrote_state=False
             )
 
-        reword_mentioned = _REWORD_MENTION_RE.search(stripped) is not None
+        reword_mentioned = _REWORD_MENTION_CHECK_RE.search(stripped) is not None
         normalized = _strip_reword_mention(stripped)
         lower = normalized.lower()
+        effective_turns = (
+            tuple(dialogue_turns) if dialogue_turns else tuple(self._dialogue_turns)
+        )
 
         if _DISCUSSION_RE.match(lower) is not None:
             return AssistantResponse(
@@ -1280,15 +1441,99 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             )
 
         return self._dispatch_command(
-            normalized, lower, now=ts, operation_id=operation_id
+            normalized,
+            lower,
+            dialogue_turns=effective_turns,
+            now=ts,
+            operation_id=operation_id,
         )
 
-    def _dispatch_regex_command(
-        self, normalized: str, *, now: datetime, operation_id: str | None
+    def _dispatch_dialogue_add(
+        self,
+        normalized: str,
+        *,
+        dialogue_turns: Sequence[DialogueTurn],
+        now: datetime,
+        operation_id: str | None,
     ) -> AssistantResponse | None:
+        last_match = _DIALOGUE_LAST_RE.match(normalized)
+        if last_match is not None:
+            start, end = last_match.span("count")
+            raw_count = (normalized[start:end] if start != -1 else "").strip().lower()
+            if not raw_count:
+                limit_last = 1
+            elif raw_count.isdigit():
+                limit_last = int(raw_count)
+            else:
+                limit_last = _RU_NUMBER_WORDS.get(raw_count, 0)
+            return self._execute_dialogue_add(
+                dialogue_turns=dialogue_turns,
+                limit_last=limit_last,
+                now=now,
+                operation_id=operation_id,
+            )
+
+        if _DIALOGUE_ALL_RE.match(normalized) is not None:
+            return self._execute_dialogue_add(
+                dialogue_turns=dialogue_turns,
+                limit_last=None,
+                now=now,
+                operation_id=operation_id,
+            )
+        return None
+
+    def _execute_dialogue_add(
+        self,
+        *,
+        dialogue_turns: Sequence[DialogueTurn],
+        limit_last: int | None,
+        now: datetime,
+        operation_id: str | None,
+    ) -> AssistantResponse:
+        if limit_last is not None and limit_last <= 0:
+            return AssistantResponse(
+                message="Укажите положительное количество выражений из диалога.",
+                wrote_state=False,
+                needs_clarification=True,
+            )
+        expressions = extract_from_dialogue(dialogue_turns, limit_last=limit_last)
+        if not expressions:
+            state = self.backend.load_state()
+            return AssistantResponse(
+                message=(
+                    "\u0412 диалоге не найдено разобранных выражений. "
+                    "Укажите, какие выражения добавить в ReWord."
+                ),
+                wrote_state=False,
+                needs_clarification=True,
+                queue_size=_queue_size(state),
+                csv_link=self.backend.get_verified_csv_link(),
+            )
+        return self.add_from_dialogue(
+            dialogue_turns, limit_last=limit_last, operation_id=operation_id, now=now
+        ).response
+
+    def _dispatch_regex_command(
+        self,
+        normalized: str,
+        *,
+        dialogue_turns: Sequence[DialogueTurn],
+        now: datetime,
+        operation_id: str | None,
+    ) -> AssistantResponse | None:
+        dialogue_resp = self._dispatch_dialogue_add(
+            normalized,
+            dialogue_turns=dialogue_turns,
+            now=now,
+            operation_id=operation_id,
+        )
+        if dialogue_resp is not None:
+            return dialogue_resp
+
         add_match = _ADD_WITH_REWORD_RE.match(normalized)
         if add_match is not None:
-            expr = _clean_extracted_expr(add_match.group("expr"))
+            raw_expr = _TRAILING_IN_REWORD_RE.sub("", add_match.group("expr"))
+            expr = _clean_extracted_expr(raw_expr)
             if not expr:
                 return AssistantResponse(
                     message="Укажите выражение после команды «Добавь \u0432 ReWord».",
@@ -1340,13 +1585,34 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         return None
 
     def _dispatch_command(
-        self, normalized: str, lower: str, *, now: datetime, operation_id: str | None
+        self,
+        normalized: str,
+        lower: str,
+        *,
+        dialogue_turns: Sequence[DialogueTurn],
+        now: datetime,
+        operation_id: str | None,
     ) -> AssistantResponse:
         regex_response = self._dispatch_regex_command(
-            normalized, now=now, operation_id=operation_id
+            normalized,
+            dialogue_turns=dialogue_turns,
+            now=now,
+            operation_id=operation_id,
         )
         if regex_response is not None:
             return regex_response
+
+        if _IMPORT_NEGATION_RE.search(lower) is not None:
+            state = self.backend.load_state()
+            return AssistantResponse(
+                message=(
+                    "Понял, импорт ещё не выполнен. Очередь "
+                    f"({_queue_size(state)} карточ.) сохранена без изменений."
+                ),
+                wrote_state=False,
+                queue_size=_queue_size(state),
+                csv_link=self.backend.get_verified_csv_link(),
+            )
 
         routes: tuple[tuple[str, Callable[[], AssistantResponse]], ...] = (
             ("настрой", lambda: self._handle_setup_command(now=now)),
@@ -1360,7 +1626,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             (
                 "импортировал",
                 lambda: self._handle_import_command(
-                    normalized, now=now, operation_id=operation_id
+                    normalized, lower=lower, now=now, operation_id=operation_id
                 ),
             ),
             (
@@ -1368,13 +1634,18 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 lambda: self.undo_last_action(operation_id=operation_id, now=now),
             ),
             ("обнови базу", self._handle_update_db_command),
-            ("проведи ревизию", lambda: self._handle_review_command(now=now)),
+            (
+                "проведи ревизию",
+                lambda: self._handle_review_command(lower=lower, now=now),
+            ),
             ("покажи прогресс", self._handle_progress_command),
             ("что повторить", lambda: self._handle_recommendations_command(now=now)),
         )
         for trigger, handler in routes:
             if trigger in lower:
                 return handler()
+        if "следующ" in lower and ("замечан" in lower or "ревиз" in lower):
+            return self._handle_review_command(lower=lower, now=now)
         if lower == "статус":
             return self.status(now=now)[1]
 
@@ -1595,22 +1866,106 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         )
 
     def _handle_import_command(
-        self, normalized: str, *, now: datetime, operation_id: str | None
+        self, normalized: str, *, lower: str, now: datetime, operation_id: str | None
     ) -> AssistantResponse:
         except_match = _CONFIRM_EXCEPT_RE.search(normalized)
-        skipped: tuple[str, ...] = ()
         if except_match is not None:
             raw_rest = except_match.group("rest")
             skipped = tuple(
                 _clean_extracted_expr(part)
-                for part in re.split(r"[,;]+", raw_rest)
+                for part in _SKIP_SPLIT_RE.split(raw_rest)
                 if _clean_extracted_expr(part)
             )
-        return self.confirm_import(
-            skipped_expressions=skipped, operation_id=operation_id, now=now
-        ).response
+            if not skipped:
+                state = self.backend.load_state()
+                q_size = _queue_size(state)
+                return AssistantResponse(
+                    message=(
+                        "Укажите, какие именно выражения были пропущены при импорте. "
+                        f"Очередь ({q_size} карточ.) сохранена без изменений."
+                    ),
+                    wrote_state=False,
+                    needs_clarification=True,
+                    queue_size=q_size,
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+            return self.confirm_import(
+                skipped_expressions=skipped, operation_id=operation_id, now=now
+            ).response
 
-    def _handle_review_command(self, *, now: datetime) -> AssistantResponse:
+        partial_match = _IMPORT_PARTIAL_COUNT_RE.search(lower)
+        if partial_match is not None:
+            imported_count = int(partial_match.group("imported"))
+            total_count = int(partial_match.group("total"))
+            if total_count > imported_count or re.search(r"не\s+(?:знаю|помню)", lower):
+                unknown_skip = max(1, total_count - imported_count)
+                return self.confirm_import(
+                    unknown_skip_count=unknown_skip, operation_id=operation_id, now=now
+                ).response
+
+        if re.search(r"не\s+(?:знаю|помню)", lower) is not None:
+            return self.confirm_import(
+                unknown_skip_count=1, operation_id=operation_id, now=now
+            ).response
+
+        return self.confirm_import(operation_id=operation_id, now=now).response
+
+    @staticmethod
+    def _parse_review_filter_and_size(lower: str) -> tuple[ReviewFilter, int]:
+        severity: Severity | None = None
+        if "критич" in lower:
+            severity = Severity.CRITICAL
+        elif "высок" in lower:
+            severity = Severity.HIGH
+        elif "средн" in lower:
+            severity = Severity.MEDIUM
+        elif "низк" in lower:
+            severity = Severity.LOW
+
+        priority: Priority | None = None
+        for prio in Priority:
+            if re.search(rf"\b{prio.value.lower()}\b", lower) is not None:
+                priority = prio
+                break
+
+        page_size = DEFAULT_REVIEW_PAGE_SIZE
+        ps_match = _REVIEW_PAGE_SIZE_RE.search(lower)
+        if ps_match is not None:
+            requested = int(ps_match.group("size"))
+            page_size = max(MIN_REVIEW_PAGE_SIZE, min(MAX_REVIEW_PAGE_SIZE, requested))
+
+        return ReviewFilter(severity=severity, study_priority=priority), page_size
+
+    @staticmethod
+    def _format_review_page_message(
+        *, findings: Sequence[ReviewFinding], page: ReviewPage, is_next_page: bool
+    ) -> str:
+        open_count = sum(1 for f in findings if f.decision is ReviewDecisionStatus.OPEN)
+        prefix = "Следующая страница ревизии" if is_next_page else "Ревизия завершена"
+        header = (
+            f"{prefix}: всего замечаний {len(findings)}, открытых {open_count}, "
+            f"показано {len(page.items)} из {page.total_matching} "
+            f"(осталось {page.remaining})."
+        )
+        if not page.items:
+            return (
+                f"{header}\n"
+                "\u0417\u0430\u043c\u0435\u0447\u0430\u043dий по выбранному "
+                "фильтру не найдено."
+            )
+        lines = [header]
+        for idx, finding in enumerate(page.items, start=page.offset + 1):
+            lines.append(
+                f"{idx}. [{finding.severity.value} | уверенность: "
+                f"{finding.confidence.value} | приоритет: "
+                f"{finding.study_priority.value}] карточка {finding.card_ref} "
+                f"({finding.card_version_ref}), поле {finding.field_name}: "
+                f"«{finding.original_text}» -> «{finding.suggested_text}» — "
+                f"{finding.reason}"
+            )
+        return "\n".join(lines)
+
+    def _handle_review_command(self, *, lower: str, now: datetime) -> AssistantResponse:
         state = self.backend.load_state()
         if _active_snapshot(state) is None:
             return AssistantResponse(
@@ -1618,16 +1973,35 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 wrote_state=False,
                 queue_size=_queue_size(state),
             )
-        findings = self.run_review(now=now)
-        open_count = sum(1 for f in findings if f.decision is ReviewDecisionStatus.OPEN)
+        rev_filter, page_size = self._parse_review_filter_and_size(lower)
+        is_next = "следующ" in lower
+        if not is_next or not state.review_findings:
+            findings = self.run_review(now=now)
+            offset = 0
+            wrote_state = True
+        else:
+            findings = state.review_findings
+            offset = (
+                self._last_review_offset
+                if rev_filter == self._last_review_filter
+                else 0
+            )
+            wrote_state = False
+
+        page = self.get_review_page(
+            offset=offset, page_size=page_size, filters=rev_filter
+        )
+        self._last_review_offset = page.offset + len(page.items)
+        self._last_review_filter = rev_filter
+        msg = self._format_review_page_message(
+            findings=findings, page=page, is_next_page=is_next and not wrote_state
+        )
         return AssistantResponse(
-            message=(
-                f"Ревизия завершена: всего замечаний {len(findings)}, "
-                f"открытых {open_count}."
-            ),
-            wrote_state=True,
+            message=msg,
+            wrote_state=wrote_state,
             queue_size=_queue_size(state),
             csv_link=self.backend.get_verified_csv_link(),
+            review_page=page,
         )
 
     def _handle_progress_command(self) -> AssistantResponse:
@@ -1687,7 +2061,144 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 settings=replace(
                     state.settings, stale_snapshot_reminded_for=active_snap_id
                 ),
+            ),
+            expected_revision=state.revision,
+        )
+
+    def _evaluate_candidate(  # ruff: ignore[too-many-parameters]
+        self,
+        *,
+        req: CardDraftRequest,
+        op_id: str,
+        cards: Sequence[QueueCard],
+        state: WorkspaceState,
+        known_vocab: tuple[str, ...],
+        now: datetime,
+        confirm_specialized: bool,
+    ) -> _EvaluatedCandidate:
+        prepared = prepare_study_card(req, known_vocabulary=known_vocab)
+        if (
+            prepared.status is not PreparationStatus.READY
+            or prepared.payload is None
+            or prepared.metadata is None
+            or prepared.unit_key is None
+        ):
+            return _EvaluatedCandidate(outcome_kind="unready", prepared=prepared)
+
+        candidate = _PreparedCandidate(
+            request=req,
+            payload=prepared.payload,
+            metadata=prepared.metadata,
+            unit_key=prepared.unit_key,
+            typo_correction=prepared.typo_correction,
+        )
+        match = find_matches(
+            candidate.payload,
+            candidate.metadata,
+            candidate.unit_key,
+            queue_cards=cards,
+            exports=state.exports,
+            vocabulary=state.vocabulary,
+            ignored=state.ignored,
+        )
+        return self._classify_matched_candidate(
+            prepared=prepared,
+            candidate=candidate,
+            match=match,
+            op_id=op_id,
+            cards=cards,
+            now=now,
+            confirm_specialized=confirm_specialized,
+        )
+
+    def _classify_matched_candidate(  # ruff: ignore[too-many-parameters]
+        self,
+        *,
+        prepared: PreparedCardResult,
+        candidate: _PreparedCandidate,
+        match: MatchResult,
+        op_id: str,
+        cards: Sequence[QueueCard],
+        now: datetime,
+        confirm_specialized: bool,
+    ) -> _EvaluatedCandidate:
+        if match.disposition is MatchDisposition.EXACT_UNIT:
+            if match.matched_source == "queue" and match.matched_card_id is not None:
+                target_card, updated_cards = self._apply_repeat_to_cards(
+                    cards, target_id=match.matched_card_id, candidate=candidate, now=now
+                )
+                study_form = target_card.current_version.payload.study_form
+                repeat_entry = HistoryEntry(
+                    operation_id=op_id,
+                    action=HistoryAction.REPEAT_REQUEST,
+                    timestamp=now,
+                    chat_id=self.chat_id,
+                    summary=f"Повторный запрос выражения «{study_form}».",
+                    card_id=target_card.card_id,
+                    version_id=target_card.current_version.version_id,
+                )
+                return _EvaluatedCandidate(
+                    outcome_kind="repeated",
+                    prepared=prepared,
+                    candidate=candidate,
+                    match=match,
+                    card=target_card,
+                    updated_cards=updated_cards,
+                    history_entry=repeat_entry,
+                )
+            return _EvaluatedCandidate(
+                outcome_kind="non_queue_exact",
+                prepared=prepared,
+                candidate=candidate,
+                match=match,
             )
+
+        stop_kind_map: dict[MatchDisposition, Literal["vocab_stop", "ambiguous"]] = {
+            MatchDisposition.BUILT_IN_RECOMMEND_STUDY: "vocab_stop",
+            MatchDisposition.STUDIED_OK: "vocab_stop",
+            MatchDisposition.STUDIED_NEEDS_REVIEW: "vocab_stop",
+            MatchDisposition.AMBIGUOUS: "ambiguous",
+        }
+        stop_kind = stop_kind_map.get(match.disposition)
+        if stop_kind is not None:
+            return _EvaluatedCandidate(
+                outcome_kind=stop_kind,
+                prepared=prepared,
+                candidate=candidate,
+                match=match,
+            )
+
+        poly_finding: ReviewFinding | None = None
+        if match.disposition is MatchDisposition.POLYSEMOUS_PARTIAL:
+            poly_finding = _build_polysemous_finding(match, candidate, now)
+            if not confirm_specialized:
+                return _EvaluatedCandidate(
+                    outcome_kind="polysemous",
+                    prepared=prepared,
+                    candidate=candidate,
+                    match=match,
+                    poly_finding=poly_finding,
+                )
+
+        new_card = _make_new_queue_card(candidate, operation_id=op_id, now=now)
+        add_entry = HistoryEntry(
+            operation_id=op_id,
+            action=HistoryAction.ADD,
+            timestamp=now,
+            chat_id=self.chat_id,
+            summary=f"Добавлена карточка «{candidate.payload.study_form}».",
+            card_id=new_card.card_id,
+            version_id=new_card.current_version.version_id,
+        )
+        return _EvaluatedCandidate(
+            outcome_kind="added",
+            prepared=prepared,
+            candidate=candidate,
+            match=match,
+            card=new_card,
+            updated_cards=(*cards, new_card),
+            history_entry=add_entry,
+            poly_finding=poly_finding,
         )
 
     def add_expression(
@@ -1699,68 +2210,104 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         confirm_specialized: bool = False,
     ) -> AddCardResponse:
         ts = _resolve_now(now)
-        try:
-            state = self.backend.load_state()
-        except DriveUnavailableError:
-            return _emergency_response_for_request(request)
+        op_id = _new_op_id("add", self.chat_id, operation_id)
 
-        if operation_id is not None:
-            existing_entry = _find_history_entry(state, operation_id)
-            if existing_entry is not None and existing_entry.card_id is not None:
-                return self._handle_idempotent_add_retry(state, existing_entry.card_id)
+        def _attempt() -> AddCardResponse:
+            try:
+                state = self.backend.load_state()
+            except DriveUnavailableError:
+                return _emergency_response_for_request(request)
 
-        state = _heal_csv_if_stale(self.backend, state)
-        active_snap = _active_snapshot(state)
-        should_remind, age_days = check_snapshot_staleness(
-            active_snap,
-            now=ts,
-            already_reminded_for=state.settings.stale_snapshot_reminded_for,
-        )
-        staleness = _StalenessInfo(
-            should_remind=should_remind,
-            age_days=age_days,
-            active_snap_id=active_snap.snapshot_id if active_snap else None,
-        )
+            if operation_id is not None:
+                existing_entry = _find_history_entry(state, operation_id)
+                if existing_entry is not None and existing_entry.card_id is not None:
+                    return self._handle_idempotent_add_retry(
+                        state, existing_entry.card_id
+                    )
 
-        prepared = prepare_study_card(
-            request, known_vocabulary=_known_vocabulary(state)
-        )
-        if (
-            prepared.status is not PreparationStatus.READY
-            or prepared.payload is None
-            or prepared.metadata is None
-            or prepared.unit_key is None
-        ):
-            return self._build_unready_add_response(
-                prepared, state=state, staleness=staleness
+            state = _heal_csv_if_stale(self.backend, state)
+            active_snap = _active_snapshot(state)
+            should_remind, age_days = check_snapshot_staleness(
+                active_snap,
+                now=ts,
+                already_reminded_for=state.settings.stale_snapshot_reminded_for,
+            )
+            staleness = _StalenessInfo(
+                should_remind=should_remind,
+                age_days=age_days,
+                active_snap_id=active_snap.snapshot_id if active_snap else None,
+            )
+            ctx = _AddContext(
+                op_id=op_id,
+                now=ts,
+                confirm_specialized=confirm_specialized,
+                should_remind=should_remind,
+                age_days=age_days,
+                active_snap_id=staleness.active_snap_id,
+            )
+            evaluated = self._evaluate_candidate(
+                req=request,
+                op_id=op_id,
+                cards=state.cards,
+                state=state,
+                known_vocab=_known_vocabulary(state),
+                now=ts,
+                confirm_specialized=confirm_specialized,
+            )
+            return self._resolve_evaluated_single_add(
+                state=state, evaluated=evaluated, staleness=staleness, ctx=ctx
             )
 
-        candidate = _PreparedCandidate(
-            request=request,
-            payload=prepared.payload,
-            metadata=prepared.metadata,
-            unit_key=prepared.unit_key,
-            typo_correction=prepared.typo_correction,
-        )
-        match = find_matches(
-            candidate.payload,
-            candidate.metadata,
-            candidate.unit_key,
-            queue_cards=state.cards,
-            exports=state.exports,
-            vocabulary=state.vocabulary,
-            ignored=state.ignored,
-        )
-        ctx = _AddContext(
-            op_id=_new_op_id("add", self.chat_id, operation_id),
-            now=ts,
-            confirm_specialized=confirm_specialized,
-            should_remind=should_remind,
-            age_days=age_days,
-            active_snap_id=staleness.active_snap_id,
-        )
-        return self._resolve_matched_add(
-            state=state, candidate=candidate, match=match, ctx=ctx
+        return self._run_with_optimistic_retry(_attempt)
+
+    def _resolve_evaluated_single_add(
+        self,
+        *,
+        state: WorkspaceState,
+        evaluated: _EvaluatedCandidate,
+        staleness: _StalenessInfo,
+        ctx: _AddContext,
+    ) -> AddCardResponse:
+        if evaluated.outcome_kind == "unready":
+            return self._build_unready_add_response(
+                evaluated.prepared, state=state, staleness=staleness
+            )
+
+        candidate = evaluated.candidate
+        match = evaluated.match
+        if candidate is None or match is None:
+            msg = "Evaluated candidate missing candidate or match"
+            raise ValueError(msg)
+
+        if evaluated.outcome_kind == "repeated":
+            return self._commit_repeated_single_add(
+                state=state,
+                candidate=candidate,
+                match=match,
+                evaluated=evaluated,
+                ctx=ctx,
+            )
+        if evaluated.outcome_kind == "non_queue_exact":
+            return self._handle_non_queue_exact_match(
+                state=state, candidate=candidate, match=match, ctx=ctx
+            )
+        if evaluated.outcome_kind in {"vocab_stop", "ambiguous"}:
+            return self._handle_vocab_stop_disposition(
+                state=state, match=match, candidate=candidate, ctx=ctx
+            )
+        if evaluated.outcome_kind == "polysemous":
+            poly_resp, _ = self._handle_polysemous_partial(
+                state=state,
+                candidate=candidate,
+                match=match,
+                extra_findings=state.review_findings,
+                ctx=ctx,
+            )
+            if poly_resp is not None:
+                return poly_resp
+
+        return self._commit_new_card(
+            state=state, candidate=candidate, match=match, evaluated=evaluated, ctx=ctx
         )
 
     def _handle_idempotent_add_retry(
@@ -1858,53 +2405,6 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             typo_correction=prepared.typo_correction,
         )
 
-    def _resolve_matched_add(
-        self,
-        *,
-        state: WorkspaceState,
-        candidate: _PreparedCandidate,
-        match: MatchResult,
-        ctx: _AddContext,
-    ) -> AddCardResponse:
-        if match.disposition is MatchDisposition.EXACT_UNIT:
-            if match.matched_source == "queue" and match.matched_card_id is not None:
-                return self._handle_repeat_queue_match(
-                    state=state, candidate=candidate, match=match, ctx=ctx
-                )
-            return self._handle_non_queue_exact_match(
-                state=state, candidate=candidate, match=match, ctx=ctx
-            )
-
-        if match.disposition in {
-            MatchDisposition.BUILT_IN_RECOMMEND_STUDY,
-            MatchDisposition.STUDIED_OK,
-            MatchDisposition.STUDIED_NEEDS_REVIEW,
-            MatchDisposition.AMBIGUOUS,
-        }:
-            return self._handle_vocab_stop_disposition(
-                state=state, match=match, candidate=candidate, ctx=ctx
-            )
-
-        extra_findings = state.review_findings
-        if match.disposition is MatchDisposition.POLYSEMOUS_PARTIAL:
-            poly_resp, extra_findings = self._handle_polysemous_partial(
-                state=state,
-                candidate=candidate,
-                match=match,
-                extra_findings=extra_findings,
-                ctx=ctx,
-            )
-            if poly_resp is not None:
-                return poly_resp
-
-        return self._commit_new_card(
-            state=state,
-            candidate=candidate,
-            match=match,
-            extra_findings=extra_findings,
-            ctx=ctx,
-        )
-
     def _handle_non_queue_exact_match(
         self,
         *,
@@ -1956,7 +2456,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         )
         if extra_findings != state.review_findings or new_settings != state.settings:
             state = self.backend.commit_state(
-                replace(state, settings=new_settings, review_findings=extra_findings)
+                replace(state, settings=new_settings, review_findings=extra_findings),
+                expected_revision=state.revision,
             )
         stale_warnings = _stale_snapshot_warning(
             ctx.age_days, should_remind=ctx.should_remind
@@ -2064,35 +2565,28 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             needs_clarification=True,
         )
 
-    def _handle_repeat_queue_match(
+    def _commit_repeated_single_add(
         self,
         *,
         state: WorkspaceState,
         candidate: _PreparedCandidate,
         match: MatchResult,
+        evaluated: _EvaluatedCandidate,
         ctx: _AddContext,
     ) -> AddCardResponse:
-        target_card, updated_cards = self._apply_repeat_to_cards(
-            state.cards,
-            target_id=match.matched_card_id or "",
-            candidate=candidate,
-            now=ctx.now,
-        )
+        target_card = evaluated.card
+        updated_cards = evaluated.updated_cards
+        entry = evaluated.history_entry
+        if target_card is None or updated_cards is None or entry is None:
+            msg = "Evaluated repeat add missing card state"
+            raise ValueError(msg)
+
         new_settings = (
             replace(state.settings, stale_snapshot_reminded_for=ctx.active_snap_id)
             if ctx.should_remind and ctx.active_snap_id is not None
             else state.settings
         )
         study_form = target_card.current_version.payload.study_form
-        entry = HistoryEntry(
-            operation_id=ctx.op_id,
-            action=HistoryAction.REPEAT_REQUEST,
-            timestamp=ctx.now,
-            chat_id=self.chat_id,
-            summary=f"Повторный запрос выражения «{study_form}».",
-            card_id=target_card.card_id,
-            version_id=target_card.current_version.version_id,
-        )
         new_state = replace(
             state,
             settings=new_settings,
@@ -2100,7 +2594,9 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             history=(*state.history, entry),
         )
         try:
-            committed = self.backend.commit_state(new_state)
+            committed = self.backend.commit_state(
+                new_state, expected_revision=state.revision
+            )
         except DriveUnavailableError:
             return _emergency_response_for_request(
                 candidate.request, snapshot_age_days=ctx.age_days
@@ -2190,34 +2686,45 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         state: WorkspaceState,
         candidate: _PreparedCandidate,
         match: MatchResult,
-        extra_findings: tuple[ReviewFinding, ...],
+        evaluated: _EvaluatedCandidate,
         ctx: _AddContext,
     ) -> AddCardResponse:
-        new_card = _make_new_queue_card(candidate, operation_id=ctx.op_id, now=ctx.now)
-        all_cards = (*state.cards, new_card)
+        new_card = evaluated.card
+        all_cards = evaluated.updated_cards
+        entry = evaluated.history_entry
+        if new_card is None or all_cards is None or entry is None:
+            msg = "Evaluated new card missing card state"
+            raise ValueError(msg)
+
+        extra_findings = state.review_findings
+        if evaluated.poly_finding is not None and not any(
+            f.finding_id == evaluated.poly_finding.finding_id for f in extra_findings
+        ):
+            extra_findings = (*extra_findings, evaluated.poly_finding)
+
+        export_rec = _build_export_record(
+            all_cards,
+            state.exports,
+            compute_csv_sha256(_serialize_queued(all_cards)),
+            ctx.now,
+        )
         new_settings = (
             replace(state.settings, stale_snapshot_reminded_for=ctx.active_snap_id)
             if ctx.should_remind and ctx.active_snap_id is not None
             else state.settings
         )
-        entry = HistoryEntry(
-            operation_id=ctx.op_id,
-            action=HistoryAction.ADD,
-            timestamp=ctx.now,
-            chat_id=self.chat_id,
-            summary=f"Добавлена карточка «{candidate.payload.study_form}».",
-            card_id=new_card.card_id,
-            version_id=new_card.current_version.version_id,
-        )
         new_state = replace(
             state,
             settings=new_settings,
             cards=all_cards,
+            exports=(*state.exports, export_rec),
             history=(*state.history, entry),
             review_findings=extra_findings,
         )
         try:
-            committed = self.backend.commit_state(new_state)
+            committed = self.backend.commit_state(
+                new_state, expected_revision=state.revision
+            )
         except DriveUnavailableError:
             return _emergency_response_for_request(
                 candidate.request, snapshot_age_days=ctx.age_days
@@ -2263,68 +2770,74 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> BatchAddResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("batch", self.chat_id, operation_id)
-        try:
-            state = self.backend.load_state()
-        except DriveUnavailableError:
-            return _emergency_batch_response(requests)
 
-        if operation_id is not None and any(
-            e.operation_id == operation_id
-            or e.operation_id.startswith(f"{operation_id}:")
-            for e in state.history
-        ):
-            q_size = _queue_size(state)
-            link = self.backend.get_verified_csv_link()
-            return BatchAddResponse(
-                response=AssistantResponse(
-                    message=(
-                        f"Пакетная операция уже выполнена ранее. "
-                        f"\u0412 очереди {q_size} карточ."
+        def _attempt() -> BatchAddResponse:
+            try:
+                state = self.backend.load_state()
+            except DriveUnavailableError:
+                return _emergency_batch_response(requests)
+
+            if operation_id is not None and any(
+                e.operation_id == operation_id
+                or e.operation_id.startswith(f"{operation_id}:")
+                for e in state.history
+            ):
+                q_size = _queue_size(state)
+                link = self.backend.get_verified_csv_link()
+                return BatchAddResponse(
+                    response=AssistantResponse(
+                        message=(
+                            f"Пакетная операция уже выполнена ранее. "
+                            f"\u0412 очереди {q_size} карточ."
+                        ),
+                        wrote_state=False,
+                        queue_size=q_size,
+                        csv_link=link,
+                        csv_stale=link is None,
                     ),
-                    wrote_state=False,
-                    queue_size=q_size,
-                    csv_link=link,
-                    csv_stale=link is None,
-                ),
-                outcomes=(),
-                added_count=0,
-                already_exists_count=0,
-                needs_clarification_count=0,
-                needs_p4_count=0,
-                failed_count=0,
-            )
+                    outcomes=(),
+                    added_count=0,
+                    already_exists_count=0,
+                    needs_clarification_count=0,
+                    needs_p4_count=0,
+                    failed_count=0,
+                )
 
-        state = _heal_csv_if_stale(self.backend, state)
-        active_snap = _active_snapshot(state)
-        should_remind, age_days = check_snapshot_staleness(
-            active_snap,
-            now=ts,
-            already_reminded_for=state.settings.stale_snapshot_reminded_for,
-        )
-        staleness = _StalenessInfo(
-            should_remind=should_remind,
-            age_days=age_days,
-            active_snap_id=active_snap.snapshot_id if active_snap else None,
-        )
-        acc = _BatchAccumulator(
-            working_cards=list(state.cards),
-            new_history=[],
-            new_findings=list(state.review_findings),
-            new_payloads=[],
-            outcomes=[],
-        )
-        known_vocab = _known_vocabulary(state)
-        for idx, req in enumerate(requests):
-            self._process_batch_item(
-                req=req,
-                item_op_id=f"{op_id}:{idx}",
-                state=state,
-                known_vocab=known_vocab,
+            state = _heal_csv_if_stale(self.backend, state)
+            active_snap = _active_snapshot(state)
+            should_remind, age_days = check_snapshot_staleness(
+                active_snap,
                 now=ts,
-                acc=acc,
+                already_reminded_for=state.settings.stale_snapshot_reminded_for,
+            )
+            staleness = _StalenessInfo(
+                should_remind=should_remind,
+                age_days=age_days,
+                active_snap_id=active_snap.snapshot_id if active_snap else None,
+            )
+            acc = _BatchAccumulator(
+                working_cards=list(state.cards),
+                new_history=[],
+                new_findings=list(state.review_findings),
+                new_payloads=[],
+                outcomes=[],
+            )
+            known_vocab = _known_vocabulary(state)
+            for idx, req in enumerate(requests):
+                self._process_batch_item(
+                    req=req,
+                    item_op_id=f"{op_id}:{idx}",
+                    state=state,
+                    known_vocab=known_vocab,
+                    now=ts,
+                    acc=acc,
+                )
+
+            return self._finalize_batch(
+                state=state, acc=acc, staleness=staleness, now=ts
             )
 
-        return self._finalize_batch(state=state, acc=acc, staleness=staleness)
+        return self._run_with_optimistic_retry(_attempt)
 
     def _process_batch_item(  # ruff: ignore[too-many-parameters]
         self,
@@ -2336,70 +2849,73 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime,
         acc: _BatchAccumulator,
     ) -> None:
-        prepared = prepare_study_card(req, known_vocabulary=known_vocab)
-        if (
-            prepared.status is not PreparationStatus.READY
-            or prepared.payload is None
-            or prepared.metadata is None
-            or prepared.unit_key is None
-        ):
-            acc.outcomes.append(self._unready_batch_outcome(req, prepared))
+        evaluated = self._evaluate_candidate(
+            req=req,
+            op_id=item_op_id,
+            cards=acc.working_cards,
+            state=state,
+            known_vocab=known_vocab,
+            now=now,
+            confirm_specialized=False,
+        )
+        if evaluated.outcome_kind == "unready":
+            acc.outcomes.append(self._unready_batch_outcome(req, evaluated.prepared))
             return
 
-        candidate = _PreparedCandidate(
-            request=req,
-            payload=prepared.payload,
-            metadata=prepared.metadata,
-            unit_key=prepared.unit_key,
-            typo_correction=prepared.typo_correction,
-        )
-        match = find_matches(
-            candidate.payload,
-            candidate.metadata,
-            candidate.unit_key,
-            queue_cards=acc.working_cards,
-            exports=state.exports,
-            vocabulary=state.vocabulary,
-            ignored=state.ignored,
-        )
-        if match.disposition in {
-            MatchDisposition.NONE,
-            MatchDisposition.BUILT_IN_UNSUITABLE,
-        }:
-            new_card = _make_new_queue_card(candidate, operation_id=item_op_id, now=now)
-            acc.working_cards.append(new_card)
+        candidate = evaluated.candidate
+        match = evaluated.match
+        if candidate is None or match is None:
+            msg = "Evaluated batch item missing candidate or match"
+            raise ValueError(msg)
+
+        if evaluated.outcome_kind == "added":
+            if (
+                evaluated.updated_cards is None
+                or evaluated.history_entry is None
+                or evaluated.card is None
+            ):
+                msg = "Evaluated batch add missing card state"
+                raise ValueError(msg)
+            acc.working_cards = list(evaluated.updated_cards)
             acc.new_payloads.append(candidate.payload)
-            acc.new_history.append(
-                HistoryEntry(
-                    operation_id=item_op_id,
-                    action=HistoryAction.ADD,
-                    timestamp=now,
-                    chat_id=self.chat_id,
-                    summary=f"Добавлена карточка «{candidate.payload.study_form}».",
-                    card_id=new_card.card_id,
-                    version_id=new_card.current_version.version_id,
-                )
-            )
+            acc.new_history.append(evaluated.history_entry)
             acc.outcomes.append(
                 BatchItemOutcome(
                     raw_expression=req.raw_expression,
                     outcome=BatchOutcomeKind.ADDED,
                     detail=f"Добавлено: {candidate.payload.study_form}",
-                    card_id=new_card.card_id,
+                    card_id=evaluated.card.card_id,
                 )
             )
             return
 
-        if match.disposition in {
-            MatchDisposition.POLYSEMOUS_PARTIAL,
-            MatchDisposition.AMBIGUOUS,
-        }:
-            if match.disposition is MatchDisposition.POLYSEMOUS_PARTIAL:
-                finding = _build_polysemous_finding(match, candidate, now)
-                if finding is not None and not any(
-                    f.finding_id == finding.finding_id for f in acc.new_findings
-                ):
-                    acc.new_findings.append(finding)
+        if evaluated.outcome_kind == "repeated":
+            if (
+                evaluated.updated_cards is None
+                or evaluated.history_entry is None
+                or evaluated.card is None
+            ):
+                msg = "Evaluated batch repeat missing card state"
+                raise ValueError(msg)
+            acc.working_cards = list(evaluated.updated_cards)
+            acc.new_history.append(evaluated.history_entry)
+            acc.has_repeat_updates = True
+            acc.outcomes.append(
+                BatchItemOutcome(
+                    raw_expression=req.raw_expression,
+                    outcome=BatchOutcomeKind.ALREADY_EXISTS,
+                    detail=f"Уже есть (queue): {match.existing_form}",
+                    card_id=evaluated.card.card_id,
+                )
+            )
+            return
+
+        if evaluated.outcome_kind in {"polysemous", "ambiguous"}:
+            if evaluated.poly_finding is not None and not any(
+                f.finding_id == evaluated.poly_finding.finding_id
+                for f in acc.new_findings
+            ):
+                acc.new_findings.append(evaluated.poly_finding)
             acc.outcomes.append(
                 BatchItemOutcome(
                     raw_expression=req.raw_expression,
@@ -2454,6 +2970,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         state: WorkspaceState,
         acc: _BatchAccumulator,
         staleness: _StalenessInfo,
+        record_export: bool,
+        now: datetime,
     ) -> WorkspaceState:
         new_settings = (
             replace(
@@ -2462,14 +2980,25 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             if staleness.should_remind and staleness.active_snap_id is not None
             else state.settings
         )
+        new_exports = state.exports
+        if record_export:
+            export_rec = _build_export_record(
+                acc.working_cards,
+                state.exports,
+                compute_csv_sha256(_serialize_queued(acc.working_cards)),
+                now,
+            )
+            new_exports = (*state.exports, export_rec)
         return self.backend.commit_state(
             replace(
                 state,
                 settings=new_settings,
                 cards=tuple(acc.working_cards),
+                exports=new_exports,
                 history=(*state.history, *acc.new_history),
                 review_findings=tuple(acc.new_findings),
-            )
+            ),
+            expected_revision=state.revision,
         )
 
     def _finalize_batch(
@@ -2478,11 +3007,12 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         state: WorkspaceState,
         acc: _BatchAccumulator,
         staleness: _StalenessInfo,
+        now: datetime,
     ) -> BatchAddResponse:
         outcomes = tuple(acc.outcomes)
         added, exists, clarify, p4, failed = self._count_batch_outcomes(outcomes)
 
-        if added == 0:
+        if added == 0 and not acc.has_repeat_updates:
             return self._build_empty_batch_response(
                 state=state,
                 outcomes=outcomes,
@@ -2492,7 +3022,11 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
 
         try:
             committed = self._commit_batch_state(
-                state=state, acc=acc, staleness=staleness
+                state=state,
+                acc=acc,
+                staleness=staleness,
+                record_export=added > 0,
+                now=now,
             )
         except DriveUnavailableError:
             warning = (
@@ -2503,7 +3037,9 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 response=AssistantResponse(
                     message=warning,
                     wrote_state=False,
-                    emergency_csv=serialize_cards(acc.new_payloads),
+                    emergency_csv=serialize_cards(acc.new_payloads)
+                    if acc.new_payloads
+                    else None,
                     warnings=(warning,),
                     snapshot_age_days=staleness.age_days,
                 ),
@@ -2674,57 +3210,63 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> tuple[ExportRecord, AssistantResponse]:
         ts = _resolve_now(now)
         op_id = _new_op_id("export", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        if operation_id is not None and _find_history_entry(state, operation_id):
-            latest_export = state.exports[-1]
-            q_size = _queue_size(state)
-            link = self.backend.get_verified_csv_link()
-            return latest_export, AssistantResponse(
-                message=(
-                    f"Выгрузка уже зафиксирована ({len(latest_export.items)} карточ.)."
+
+        def _attempt() -> tuple[ExportRecord, AssistantResponse]:
+            state = self.backend.load_state()
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                latest_export = state.exports[-1]
+                q_size = _queue_size(state)
+                link = self.backend.get_verified_csv_link()
+                return latest_export, AssistantResponse(
+                    message=(
+                        "Выгрузка уже зафиксирована "
+                        f"({len(latest_export.items)} карточ.)."
+                    ),
+                    wrote_state=False,
+                    queue_size=q_size,
+                    csv_link=link,
+                    csv_stale=link is None,
+                )
+
+            state = _heal_csv_if_stale(self.backend, state)
+            queued = _queued_cards(state)
+            export_rec = _build_export_record(
+                queued, state.exports, compute_csv_sha256(_serialize_queued(queued)), ts
+            )
+            entry = HistoryEntry(
+                operation_id=op_id,
+                action=HistoryAction.EXPORT,
+                timestamp=ts,
+                chat_id=self.chat_id,
+                summary=f"Выгрузка очереди ({len(queued)} карточ.).",
+            )
+            committed = self.backend.commit_state(
+                replace(
+                    state,
+                    exports=(*state.exports, export_rec),
+                    history=(*state.history, entry),
                 ),
-                wrote_state=False,
-                queue_size=q_size,
-                csv_link=link,
-                csv_stale=link is None,
+                expected_revision=state.revision,
+            )
+            csv_link, csv_stale, warnings = _write_csv_or_mark_stale(
+                self.backend, committed
+            )
+            msg = (
+                f"Подготовлена актуальная выгрузка: {len(queued)} карточ. "
+                "Очередь сохранена до подтверждения импорта."
+            )
+            if csv_link is not None:
+                msg = f"{msg} Ссылка: {csv_link}"
+            return export_rec, AssistantResponse(
+                message=msg,
+                wrote_state=True,
+                queue_size=len(queued),
+                csv_link=csv_link,
+                csv_stale=csv_stale,
+                warnings=warnings,
             )
 
-        state = _heal_csv_if_stale(self.backend, state)
-        queued = _queued_cards(state)
-        export_rec = _build_export_record(
-            queued, state.exports, compute_csv_sha256(_serialize_queued(queued)), ts
-        )
-        entry = HistoryEntry(
-            operation_id=op_id,
-            action=HistoryAction.EXPORT,
-            timestamp=ts,
-            chat_id=self.chat_id,
-            summary=f"Выгрузка очереди ({len(queued)} карточ.).",
-        )
-        committed = self.backend.commit_state(
-            replace(
-                state,
-                exports=(*state.exports, export_rec),
-                history=(*state.history, entry),
-            )
-        )
-        csv_link, csv_stale, warnings = _write_csv_or_mark_stale(
-            self.backend, committed
-        )
-        msg = (
-            f"Подготовлена актуальная выгрузка: {len(queued)} карточ. "
-            "Очередь сохранена до подтверждения импорта."
-        )
-        if csv_link is not None:
-            msg = f"{msg} Ссылка: {csv_link}"
-        return export_rec, AssistantResponse(
-            message=msg,
-            wrote_state=True,
-            queue_size=len(queued),
-            csv_link=csv_link,
-            csv_stale=csv_stale,
-            warnings=warnings,
-        )
+        return self._run_with_optimistic_retry(_attempt)
 
     def confirm_import(
         self,
@@ -2737,33 +3279,185 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> ConfirmImportResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("confirm", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        q_size = _queue_size(state)
-        verified_link = self.backend.get_verified_csv_link()
 
-        if operation_id is not None and _find_history_entry(state, operation_id):
-            return ConfirmImportResponse(
-                response=AssistantResponse(
-                    message="Подтверждение импорта уже выполнено ранее.",
-                    wrote_state=False,
-                    queue_size=q_size,
-                    csv_link=verified_link,
-                ),
-                confirmed_count=0,
-                remaining_count=q_size,
+        def _attempt() -> ConfirmImportResponse:
+            state = self.backend.load_state()
+            q_size = _queue_size(state)
+            verified_link = self.backend.get_verified_csv_link()
+
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                return ConfirmImportResponse(
+                    response=AssistantResponse(
+                        message="Подтверждение импорта уже выполнено ранее.",
+                        wrote_state=False,
+                        queue_size=q_size,
+                        csv_link=verified_link,
+                    ),
+                    confirmed_count=0,
+                    remaining_count=q_size,
+                )
+
+            if (
+                unknown_skip_count is not None
+                and unknown_skip_count > 0
+                and not skipped_expressions
+            ):
+                return ConfirmImportResponse(
+                    response=AssistantResponse(
+                        message=(
+                            f"Вся очередь ({q_size} карточ.) сохранена без изменений: "
+                            f"назовите {unknown_skip_count} пропущенных карточек или "
+                            "загрузите свежий снимок ReWord для сверки."
+                        ),
+                        wrote_state=False,
+                        needs_clarification=True,
+                        queue_size=q_size,
+                        csv_link=verified_link,
+                    ),
+                    confirmed_count=0,
+                    remaining_count=q_size,
+                )
+
+            target_or_resp = _resolve_target_export(
+                state=state,
+                export_id=export_id,
+                q_size=q_size,
+                verified_link=verified_link,
+                now=ts,
+            )
+            if isinstance(target_or_resp, ConfirmImportResponse):
+                return target_or_resp
+
+            return self._apply_export_confirmation(
+                state=state,
+                target=target_or_resp,
+                skipped_expressions=skipped_expressions,
+                verified_link=verified_link,
+                op_id=op_id,
+                now=ts,
             )
 
-        if (
-            unknown_skip_count is not None
-            and unknown_skip_count > 0
-            and not skipped_expressions
-        ):
+        return self._run_with_optimistic_retry(_attempt)
+
+    @staticmethod
+    def _update_exports_after_confirm(
+        exports: Sequence[ExportRecord],
+        target: ExportRecord,
+        *,
+        confirmed_set: frozenset[str],
+        skipped_set: frozenset[str],
+        superseded_set: frozenset[str],
+    ) -> tuple[str, tuple[ExportRecord, ...]]:
+        target_updates: dict[str, ExportItemStatus] = {
+            **dict.fromkeys(confirmed_set, ExportItemStatus.CONFIRMED),
+            **dict.fromkeys(skipped_set, ExportItemStatus.SKIPPED),
+        }
+        if target.export_id == CURRENT_QUEUE_EXPORT_ID:
+            if not confirmed_set:
+                return target.export_id, tuple(exports)
+            persisted_id = f"exp-{len(exports) + 1}-{uuid4().hex[:8]}"
+            persisted_export = _update_export_item_statuses(
+                replace(target, export_id=persisted_id),
+                target_updates,
+                confirmed_additions=confirmed_set,
+            )
+            working_exports: tuple[ExportRecord, ...] = (*exports, persisted_export)
+        else:
+            persisted_id = target.export_id
+            working_exports = tuple(
+                _update_export_item_statuses(
+                    exp, target_updates, confirmed_additions=confirmed_set
+                )
+                if exp.export_id == target.export_id
+                else exp
+                for exp in exports
+            )
+
+        if superseded_set:
+            superseded_updates: dict[str, ExportItemStatus] = dict.fromkeys(
+                superseded_set, ExportItemStatus.SUPERSEDED_TO_REVIEW
+            )
+            working_exports = tuple(
+                _update_export_item_statuses(exp, superseded_updates)
+                for exp in working_exports
+            )
+        return persisted_id, working_exports
+
+    @staticmethod
+    def _collect_confirmation_changes(
+        active_items: Sequence[ExportItem],
+        card_map: dict[str, QueueCard],
+        skipped_expressions: Sequence[str],
+        now: datetime,
+    ) -> tuple[
+        tuple[QueueCard, ...],
+        frozenset[str],
+        frozenset[str],
+        frozenset[str],
+        tuple[ReviewFinding, ...],
+    ]:
+        newly_confirmed_vids: set[str] = set()
+        skipped_vids: set[str] = set()
+        superseded_vids: set[str] = set()
+        routed_findings: list[ReviewFinding] = []
+        updated_map = dict(card_map)
+
+        for item in active_items:
+            card = updated_map[item.card_id]
+            if _match_skipped_expression(item.study_form, skipped_expressions):
+                skipped_vids.add(item.version_id)
+                continue
+            newly_confirmed_vids.add(item.version_id)
+            if card.current_version.version_id != item.version_id:
+                superseded_vids.add(card.current_version.version_id)
+                routed_findings.extend(_route_new_edit_findings(card, item, now=now))
+            updated_map[card.card_id] = replace(
+                card, state=CardQueueState.IMPORTED, updated_at=now
+            )
+
+        return (
+            tuple(updated_map.values()),
+            frozenset(newly_confirmed_vids),
+            frozenset(skipped_vids),
+            frozenset(superseded_vids),
+            tuple(routed_findings),
+        )
+
+    def _apply_export_confirmation(  # ruff: ignore[too-many-parameters]
+        self,
+        *,
+        state: WorkspaceState,
+        target: ExportRecord,
+        skipped_expressions: Sequence[str],
+        verified_link: str | None,
+        op_id: str,
+        now: datetime,
+    ) -> ConfirmImportResponse:
+        card_map = {c.card_id: c for c in state.cards}
+        active_items = tuple(
+            item
+            for item in target.items
+            if target.status_for_version(item.version_id) is ExportItemStatus.PENDING
+            and (c := card_map.get(item.card_id)) is not None
+            and c.state is CardQueueState.QUEUED
+        )
+        unresolved = tuple(
+            raw_skip
+            for raw_skip in skipped_expressions
+            if raw_skip.strip()
+            and not any(
+                _match_skipped_expression(item.study_form, (raw_skip,))
+                for item in active_items
+            )
+        )
+        if unresolved:
+            q_size = _queue_size(state)
             return ConfirmImportResponse(
                 response=AssistantResponse(
                     message=(
-                        f"Вся очередь ({q_size} карточ.) сохранена без изменений: "
-                        f"назовите {unknown_skip_count} пропущенных карточек или "
-                        "загрузите свежий снимок ReWord для сверки."
+                        "\u041d\u0435 найдены в выгрузке пропущенные выражения: "
+                        f"{', '.join(unresolved)}. Вся очередь ({q_size} карточ.) "
+                        "сохранена без изменений."
                     ),
                     wrote_state=False,
                     needs_clarification=True,
@@ -2772,104 +3466,53 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 ),
                 confirmed_count=0,
                 remaining_count=q_size,
+                unresolved_skips=unresolved,
             )
 
-        target_or_resp = _resolve_target_export(
-            state=state,
-            export_id=export_id,
-            q_size=q_size,
-            verified_link=verified_link,
-            now=ts,
+        changes = self._collect_confirmation_changes(
+            active_items, card_map, skipped_expressions, now
         )
-        if isinstance(target_or_resp, ConfirmImportResponse):
-            return target_or_resp
-
-        return self._apply_export_confirmation(
-            state=state,
-            target=target_or_resp,
-            skipped_expressions=skipped_expressions,
-            op_id=op_id,
-            now=ts,
-        )
-
-    @staticmethod
-    def _update_exports_after_confirm(
-        exports: Sequence[ExportRecord],
-        target: ExportRecord,
-        confirmed_set: frozenset[str],
-    ) -> tuple[str, tuple[ExportRecord, ...]]:
-        if target.export_id == CURRENT_QUEUE_EXPORT_ID:
-            if not confirmed_set:
-                return target.export_id, tuple(exports)
-            persisted_id = f"exp-{len(exports) + 1}-{uuid4().hex[:8]}"
-            persisted_export = replace(
-                target, export_id=persisted_id, confirmed_version_ids=confirmed_set
-            )
-            return persisted_id, (*exports, persisted_export)
-        updated_exports = tuple(
-            replace(
-                exp, confirmed_version_ids=(exp.confirmed_version_ids | confirmed_set)
-            )
-            if exp.export_id == target.export_id
-            else exp
-            for exp in exports
-        )
-        return target.export_id, updated_exports
-
-    def _apply_export_confirmation(
-        self,
-        *,
-        state: WorkspaceState,
-        target: ExportRecord,
-        skipped_expressions: Sequence[str],
-        op_id: str,
-        now: datetime,
-    ) -> ConfirmImportResponse:
-        updated_card_map = {c.card_id: c for c in state.cards}
-        newly_confirmed_vids: set[str] = set()
-        routed_findings: list[ReviewFinding] = []
-        confirmed_count = 0
-
-        for item in target.items:
-            if item.version_id in target.confirmed_version_ids:
-                continue
-            card = updated_card_map.get(item.card_id)
-            if card is None or card.state is not CardQueueState.QUEUED:
-                continue
-            if _match_skipped_expression(item.study_form, skipped_expressions):
-                continue
-
-            newly_confirmed_vids.add(item.version_id)
-            confirmed_count += 1
-            if card.current_version.version_id != item.version_id:
-                routed_findings.extend(_route_new_edit_findings(card, item, now=now))
-            updated_card_map[card.card_id] = replace(
-                card, state=CardQueueState.IMPORTED, updated_at=now
-            )
-
-        updated_cards = tuple(updated_card_map[c.card_id] for c in state.cards)
+        updated_cards, confirmed_set, skipped_set, superseded_set, routed = changes
         persisted_id, updated_exports = self._update_exports_after_confirm(
-            state.exports, target, frozenset(newly_confirmed_vids)
-        )
-        entry = HistoryEntry(
-            operation_id=op_id,
-            action=HistoryAction.CONFIRM_IMPORT,
-            timestamp=now,
-            chat_id=self.chat_id,
-            summary=(
-                f"Подтверждён импорт {confirmed_count} карточ. "
-                f"из выгрузки {persisted_id}."
-            ),
+            state.exports,
+            target,
+            confirmed_set=confirmed_set,
+            skipped_set=skipped_set,
+            superseded_set=superseded_set,
         )
         committed = self.backend.commit_state(
             replace(
                 state,
                 cards=updated_cards,
                 exports=updated_exports,
-                history=(*state.history, entry),
-                review_findings=(*state.review_findings, *routed_findings),
-            )
+                history=(
+                    *state.history,
+                    HistoryEntry(
+                        operation_id=op_id,
+                        action=HistoryAction.CONFIRM_IMPORT,
+                        timestamp=now,
+                        chat_id=self.chat_id,
+                        summary=(
+                            f"Подтверждён импорт {len(confirmed_set)} карточ. "
+                            f"из выгрузки {persisted_id}."
+                        ),
+                    ),
+                ),
+                review_findings=(*state.review_findings, *routed),
+            ),
+            expected_revision=state.revision,
         )
+        return self._build_confirm_success_response(
+            committed=committed, confirmed_count=len(confirmed_set), routed=routed
+        )
+
+    def _build_confirm_success_response(
+        self,
+        *,
+        committed: WorkspaceState,
+        confirmed_count: int,
+        routed: tuple[ReviewFinding, ...],
+    ) -> ConfirmImportResponse:
         csv_link, csv_stale, warnings = _write_csv_or_mark_stale(
             self.backend, committed
         )
@@ -2878,7 +3521,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             f"Подтверждён импорт {confirmed_count} карточ. "
             f"\u0412 очереди осталось {remaining_count}."
         )
-        if routed_findings:
+        if routed:
             msg = f"{msg} Изменённые после выгрузки правки переданы \u0432 ревизию."
         if csv_link is not None:
             msg = f"{msg} Ссылка: {csv_link}"
@@ -2893,7 +3536,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             ),
             confirmed_count=confirmed_count,
             remaining_count=remaining_count,
-            routed_to_review=tuple(routed_findings),
+            routed_to_review=routed,
         )
 
     def edit_card(  # ruff: ignore[too-many-parameters]
@@ -2911,18 +3554,106 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> EditCardResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("edit", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        card = next((c for c in state.cards if c.card_id == card_id), None)
-        if card is None:
-            msg = f"Card not found: {card_id}"
-            raise ValueError(msg)
 
-        if operation_id is not None and _find_history_entry(state, operation_id):
+        def _attempt() -> EditCardResponse:
+            state = self.backend.load_state()
+            card = next((c for c in state.cards if c.card_id == card_id), None)
+            if card is None:
+                msg = f"Card not found: {card_id}"
+                raise ValueError(msg)
+
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                return EditCardResponse(
+                    response=AssistantResponse(
+                        message=(
+                            f"Правка карточки "
+                            f"«{card.current_version.payload.study_form}» "
+                            "уже применена."
+                        ),
+                        wrote_state=False,
+                        queue_size=_queue_size(state),
+                        csv_link=self.backend.get_verified_csv_link(),
+                    ),
+                    card=card,
+                    diff_lines=(),
+                )
+
+            if card.state is CardQueueState.REMOVED:
+                msg = "Cannot edit a removed card"
+                raise ValueError(msg)
+
+            new_payload = _validate_and_build_edit_payload(
+                card.current_version.payload,
+                {
+                    "translation_ru": translation_ru,
+                    "example1_en": example1_en,
+                    "example1_ru": example1_ru,
+                    "example2_en": example2_en,
+                    "example2_ru": example2_ru,
+                    "ipa": ipa,
+                },
+            )
+            if card.state is CardQueueState.IMPORTED:
+                return self._route_imported_card_edit(
+                    state=state, card=card, new_payload=new_payload, op_id=op_id, now=ts
+                )
+            return self._commit_card_edit(
+                state=state, card=card, new_payload=new_payload, op_id=op_id, now=ts
+            )
+
+        return self._run_with_optimistic_retry(_attempt)
+
+    def _route_imported_card_edit(
+        self,
+        *,
+        state: WorkspaceState,
+        card: QueueCard,
+        new_payload: CardPayload,
+        op_id: str,
+        now: datetime,
+    ) -> EditCardResponse:
+        old_ver = card.current_version
+        diff_lines, _ = _compute_edit_diff_and_warnings(
+            old_ver.payload, new_payload, was_exported_unconfirmed=False
+        )
+        new_findings: list[ReviewFinding] = []
+        for field_name, old_val, new_val in zip(
+            PAYLOAD_FIELD_NAMES,
+            old_ver.payload.to_row(),
+            new_payload.to_row(),
+            strict=True,
+        ):
+            if old_val == new_val:
+                continue
+            new_findings.append(
+                ReviewFinding(
+                    finding_id=f"manual-edit-{card.card_id}-{op_id}-{field_name}",
+                    card_ref=card.card_id,
+                    card_version_ref=old_ver.version_id,
+                    field_name=field_name,
+                    original_text=old_val,
+                    suggested_text=new_val,
+                    reason=(
+                        f"Карточка «{old_ver.payload.study_form}» уже импортирована "
+                        "в ReWord; предложенная правка сохранена в ревизию для "
+                        "ручного применения."
+                    ),
+                    severity=Severity.MEDIUM,
+                    confidence=Confidence.HIGH,
+                    study_priority=old_ver.metadata.linguistics.priority,
+                    category="GPT",
+                    decision=ReviewDecisionStatus.OPEN,
+                    manual_edit_text=new_val,
+                    created_at=now,
+                )
+            )
+        findings_tuple = tuple(new_findings)
+        if not findings_tuple:
             return EditCardResponse(
                 response=AssistantResponse(
                     message=(
-                        f"Правка карточки «{card.current_version.payload.study_form}» "
-                        "уже применена."
+                        f"Карточка «{old_ver.payload.study_form}» уже импортирована "
+                        "в ReWord; изменений относительно текущей редакции не найдено."
                     ),
                     wrote_state=False,
                     queue_size=_queue_size(state),
@@ -2932,19 +3663,46 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 diff_lines=(),
             )
 
-        new_payload = _validate_and_build_edit_payload(
-            card.current_version.payload,
-            {
-                "translation_ru": translation_ru,
-                "example1_en": example1_en,
-                "example1_ru": example1_ru,
-                "example2_en": example2_en,
-                "example2_ru": example2_ru,
-                "ipa": ipa,
-            },
+        entry = HistoryEntry(
+            operation_id=op_id,
+            action=HistoryAction.REVIEW_DECISION,
+            timestamp=now,
+            chat_id=self.chat_id,
+            summary=(
+                f"Правка уже импортированной карточки "
+                f"«{old_ver.payload.study_form}» передана в ревизию."
+            ),
+            card_id=card.card_id,
+            version_id=old_ver.version_id,
         )
-        return self._commit_card_edit(
-            state=state, card=card, new_payload=new_payload, op_id=op_id, now=ts
+        committed = self.backend.commit_state(
+            replace(
+                state,
+                review_findings=(*state.review_findings, *findings_tuple),
+                history=(*state.history, entry),
+            ),
+            expected_revision=state.revision,
+        )
+        manual_lines = "\n".join(
+            f"- {f.field_name}: {f.manual_edit_text}" for f in findings_tuple
+        )
+        msg = (
+            f"Карточка «{old_ver.payload.study_form}» уже импортирована в ReWord, "
+            "поэтому версия в очереди не изменена. Правка сохранена в ревизию "
+            "для ручного переноса в приложение:\n"
+            f"{manual_lines}"
+        )
+        return EditCardResponse(
+            response=AssistantResponse(
+                message=msg,
+                wrote_state=True,
+                queue_size=_queue_size(committed),
+                csv_link=self.backend.get_verified_csv_link(),
+                routed_to_review=findings_tuple,
+            ),
+            card=card,
+            diff_lines=diff_lines,
+            routed_to_review=findings_tuple,
         )
 
     def _commit_card_edit(
@@ -3001,7 +3759,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                     for c in state.cards
                 ),
                 history=(*state.history, entry),
-            )
+            ),
+            expected_revision=state.revision,
         )
         csv_link, csv_stale, csv_warnings = _write_csv_or_mark_stale(
             self.backend, committed
@@ -3035,160 +3794,175 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> AssistantResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("remove", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        if operation_id is not None and _find_history_entry(state, operation_id):
-            return AssistantResponse(
-                message="Удаление уже было обработано ранее.",
-                wrote_state=False,
-                queue_size=_queue_size(state),
-                csv_link=self.backend.get_verified_csv_link(),
+
+        def _attempt() -> AssistantResponse:
+            state = self.backend.load_state()
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                return AssistantResponse(
+                    message="Удаление уже было обработано ранее.",
+                    wrote_state=False,
+                    queue_size=_queue_size(state),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            card = next((c for c in state.cards if c.card_id == card_id), None)
+            if card is None:
+                msg = f"Card not found: {card_id}"
+                raise ValueError(msg)
+
+            study_form = card.current_version.payload.study_form
+            if card.state is CardQueueState.IMPORTED:
+                entry = HistoryEntry(
+                    operation_id=op_id,
+                    action=HistoryAction.REMOVE,
+                    timestamp=ts,
+                    chat_id=self.chat_id,
+                    summary=(
+                        f"Запрос удаления уже импортированной карточки "
+                        f"«{study_form}»; выдана ручная инструкция."
+                    ),
+                    card_id=card.card_id,
+                    version_id=card.current_version.version_id,
+                    previous_state=CardQueueState.IMPORTED,
+                )
+                committed = self.backend.commit_state(
+                    replace(state, history=(*state.history, entry)),
+                    expected_revision=state.revision,
+                )
+                return AssistantResponse(
+                    message=(
+                        f"Карточка «{study_form}» уже импортирована \u0432 ReWord "
+                        "и не удаляется автоматически. Откройте приложение ReWord "
+                        f"на iPhone, найдите карточку «{study_form}» и удалите её "
+                        "вручную."
+                    ),
+                    wrote_state=True,
+                    queue_size=_queue_size(committed),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            if card.state is CardQueueState.REMOVED:
+                return AssistantResponse(
+                    message=f"Карточка «{study_form}» уже убрана из очереди.",
+                    wrote_state=False,
+                    queue_size=_queue_size(state),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            updated_cards = tuple(
+                replace(c, state=CardQueueState.REMOVED, updated_at=ts)
+                if c.card_id == card_id
+                else c
+                for c in state.cards
             )
-
-        card = next((c for c in state.cards if c.card_id == card_id), None)
-        if card is None:
-            msg = f"Card not found: {card_id}"
-            raise ValueError(msg)
-
-        study_form = card.current_version.payload.study_form
-        if card.state is CardQueueState.IMPORTED:
             entry = HistoryEntry(
                 operation_id=op_id,
                 action=HistoryAction.REMOVE,
                 timestamp=ts,
                 chat_id=self.chat_id,
-                summary=(
-                    f"Запрос удаления уже импортированной карточки «{study_form}»; "
-                    "выдана ручная инструкция."
-                ),
+                summary=f"Убрана из очереди карточка «{study_form}».",
                 card_id=card.card_id,
                 version_id=card.current_version.version_id,
-                previous_state=CardQueueState.IMPORTED,
+                previous_state=CardQueueState.QUEUED,
             )
             committed = self.backend.commit_state(
-                replace(state, history=(*state.history, entry))
+                replace(state, cards=updated_cards, history=(*state.history, entry)),
+                expected_revision=state.revision,
             )
+            csv_link, csv_stale, csv_warnings = _write_csv_or_mark_stale(
+                self.backend, committed
+            )
+            copy_warn = (
+                "Уже скачанная копия CSV на устройстве не изменилась; при импорте "
+                "используйте обновлённый файл."
+            )
+            q_size = _queue_size(committed)
             return AssistantResponse(
                 message=(
-                    f"Карточка «{study_form}» уже импортирована \u0432 ReWord и не "
-                    "удаляется автоматически. Откройте приложение ReWord на iPhone, "
-                    f"найдите карточку «{study_form}» и удалите её вручную."
+                    f"Карточка «{study_form}» убрана из очереди (осталось {q_size}).\n"
+                    f"{copy_warn}"
                 ),
                 wrote_state=True,
-                queue_size=_queue_size(committed),
-                csv_link=self.backend.get_verified_csv_link(),
+                queue_size=q_size,
+                csv_link=csv_link,
+                csv_stale=csv_stale,
+                warnings=(copy_warn, *csv_warnings),
             )
 
-        if card.state is CardQueueState.REMOVED:
-            return AssistantResponse(
-                message=f"Карточка «{study_form}» уже убрана из очереди.",
-                wrote_state=False,
-                queue_size=_queue_size(state),
-                csv_link=self.backend.get_verified_csv_link(),
-            )
-
-        updated_cards = tuple(
-            replace(c, state=CardQueueState.REMOVED, updated_at=ts)
-            if c.card_id == card_id
-            else c
-            for c in state.cards
-        )
-        entry = HistoryEntry(
-            operation_id=op_id,
-            action=HistoryAction.REMOVE,
-            timestamp=ts,
-            chat_id=self.chat_id,
-            summary=f"Убрана из очереди карточка «{study_form}».",
-            card_id=card.card_id,
-            version_id=card.current_version.version_id,
-            previous_state=CardQueueState.QUEUED,
-        )
-        committed = self.backend.commit_state(
-            replace(state, cards=updated_cards, history=(*state.history, entry))
-        )
-        csv_link, csv_stale, csv_warnings = _write_csv_or_mark_stale(
-            self.backend, committed
-        )
-        copy_warn = (
-            "Уже скачанная копия CSV на устройстве не изменилась; при импорте "
-            "используйте обновлённый файл."
-        )
-        q_size = _queue_size(committed)
-        return AssistantResponse(
-            message=(
-                f"Карточка «{study_form}» убрана из очереди (осталось {q_size}).\n"
-                f"{copy_warn}"
-            ),
-            wrote_state=True,
-            queue_size=q_size,
-            csv_link=csv_link,
-            csv_stale=csv_stale,
-            warnings=(copy_warn, *csv_warnings),
-        )
+        return self._run_with_optimistic_retry(_attempt)
 
     def undo_last_action(
         self, *, operation_id: str | None = None, now: datetime | None = None
     ) -> AssistantResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("undo", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        if operation_id is not None and _find_history_entry(state, operation_id):
-            return AssistantResponse(
-                message="Отмена уже была выполнена ранее.",
-                wrote_state=False,
-                queue_size=_queue_size(state),
-                csv_link=self.backend.get_verified_csv_link(),
+
+        def _attempt() -> AssistantResponse:
+            state = self.backend.load_state()
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                return AssistantResponse(
+                    message="Отмена уже была выполнена ранее.",
+                    wrote_state=False,
+                    queue_size=_queue_size(state),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            target_entry = _find_latest_undoable_entry(state.history)
+            if target_entry is None or target_entry.card_id is None:
+                return AssistantResponse(
+                    message="\u041d\u0435т доступных действий для отмены.",
+                    wrote_state=False,
+                    queue_size=_queue_size(state),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            card = next(
+                (c for c in state.cards if c.card_id == target_entry.card_id), None
+            )
+            if card is None:
+                return AssistantResponse(
+                    message="Целевая карточка для отмены не найдена.",
+                    wrote_state=False,
+                    queue_size=_queue_size(state),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            study_form = card.current_version.payload.study_form
+            if card.state is CardQueueState.IMPORTED:
+                undo_entry = HistoryEntry(
+                    operation_id=op_id,
+                    action=HistoryAction.UNDO,
+                    timestamp=ts,
+                    chat_id=self.chat_id,
+                    summary=(
+                        f"Запрос отмены после импорта для «{study_form}»; "
+                        "выдана ручная инструкция."
+                    ),
+                    card_id=card.card_id,
+                    version_id=target_entry.version_id,
+                    previous_state=CardQueueState.IMPORTED,
+                )
+                committed = self.backend.commit_state(
+                    replace(state, history=(*state.history, undo_entry)),
+                    expected_revision=state.revision,
+                )
+                return AssistantResponse(
+                    message=(
+                        f"Карточка «{study_form}» уже импортирована \u0432 ReWord, "
+                        "поэтому история и факт импорта сохранены. Откройте ReWord на "
+                        f"iPhone и удалите или исправьте карточку «{study_form}» "
+                        "вручную."
+                    ),
+                    wrote_state=True,
+                    queue_size=_queue_size(committed),
+                    csv_link=self.backend.get_verified_csv_link(),
+                )
+
+            return self._undo_queued_entry(
+                state=state, card=card, target_entry=target_entry, op_id=op_id, now=ts
             )
 
-        target_entry = _find_latest_undoable_entry(state.history)
-        if target_entry is None or target_entry.card_id is None:
-            return AssistantResponse(
-                message="\u041d\u0435т доступных действий для отмены.",
-                wrote_state=False,
-                queue_size=_queue_size(state),
-                csv_link=self.backend.get_verified_csv_link(),
-            )
-
-        card = next((c for c in state.cards if c.card_id == target_entry.card_id), None)
-        if card is None:
-            return AssistantResponse(
-                message="Целевая карточка для отмены не найдена.",
-                wrote_state=False,
-                queue_size=_queue_size(state),
-                csv_link=self.backend.get_verified_csv_link(),
-            )
-
-        study_form = card.current_version.payload.study_form
-        if card.state is CardQueueState.IMPORTED:
-            undo_entry = HistoryEntry(
-                operation_id=op_id,
-                action=HistoryAction.UNDO,
-                timestamp=ts,
-                chat_id=self.chat_id,
-                summary=(
-                    f"Запрос отмены после импорта для «{study_form}»; "
-                    "выдана ручная инструкция."
-                ),
-                card_id=card.card_id,
-                version_id=target_entry.version_id,
-                previous_state=CardQueueState.IMPORTED,
-            )
-            committed = self.backend.commit_state(
-                replace(state, history=(*state.history, undo_entry))
-            )
-            return AssistantResponse(
-                message=(
-                    f"Карточка «{study_form}» уже импортирована \u0432 ReWord, поэтому "
-                    "история и факт импорта сохранены. Откройте ReWord на iPhone и "
-                    f"удалите или исправьте карточку «{study_form}» вручную."
-                ),
-                wrote_state=True,
-                queue_size=_queue_size(committed),
-                csv_link=self.backend.get_verified_csv_link(),
-            )
-
-        return self._undo_queued_entry(
-            state=state, card=card, target_entry=target_entry, op_id=op_id, now=ts
-        )
+        return self._run_with_optimistic_retry(_attempt)
 
     def _undo_queued_entry(
         self,
@@ -3240,7 +4014,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             previous_state=card.state,
         )
         committed = self.backend.commit_state(
-            replace(state, cards=updated_cards, history=(*state.history, undo_entry))
+            replace(state, cards=updated_cards, history=(*state.history, undo_entry)),
+            expected_revision=state.revision,
         )
         csv_link, csv_stale, csv_warnings = _write_csv_or_mark_stale(
             self.backend, committed
@@ -3266,116 +4041,177 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> SnapshotUploadResponse:
         ts = _resolve_now(now)
-        state = self.backend.load_state()
-        q_size = _queue_size(state)
-        verified_link = self.backend.get_verified_csv_link()
-
         try:
             candidate = load_sqlite_snapshot(
                 db_path, snapshot_id=snapshot_id, file_id=f"pending-{snapshot_id}"
             )
         except (CorruptedSnapshotError, SnapshotError) as exc:
+            state = self.backend.load_state()
             return SnapshotUploadResponse(
                 response=AssistantResponse(
                     message=f"\u041d\u0435 удалось прочитать снимок: {exc}",
                     wrote_state=False,
-                    queue_size=q_size,
-                    csv_link=verified_link,
+                    queue_size=_queue_size(state),
+                    csv_link=self.backend.get_verified_csv_link(),
                     warnings=(str(exc),),
                 )
             )
 
-        current_active = _active_snapshot(state)
-        try:
-            ingest_result = ingest_snapshot(
-                candidate,
-                current_active=current_active,
-                stored_backups=state.snapshots,
-                chronology_choice=chronology_choice,
-            )
-        except SnapshotError as exc:
-            return SnapshotUploadResponse(
-                response=AssistantResponse(
-                    message=str(exc),
-                    wrote_state=False,
-                    queue_size=q_size,
-                    csv_link=verified_link,
-                    warnings=(str(exc),),
+        cached_backup: list[DriveResource] = []
+
+        def _attempt() -> SnapshotUploadResponse:
+            state = self.backend.load_state()
+            q_size = _queue_size(state)
+            verified_link = self.backend.get_verified_csv_link()
+            current_active = _active_snapshot(state)
+            try:
+                ingest_result = ingest_snapshot(
+                    candidate,
+                    current_active=current_active,
+                    stored_backups=state.snapshots,
+                    chronology_choice=chronology_choice,
                 )
-            )
+            except SnapshotError as exc:
+                return SnapshotUploadResponse(
+                    response=AssistantResponse(
+                        message=str(exc),
+                        wrote_state=False,
+                        queue_size=q_size,
+                        csv_link=verified_link,
+                        warnings=(str(exc),),
+                    )
+                )
 
-        if ingest_result.needs_chronology_choice:
-            return SnapshotUploadResponse(
-                response=AssistantResponse(
-                    message=ingest_result.reason,
-                    wrote_state=False,
-                    needs_clarification=True,
-                    queue_size=q_size,
-                    csv_link=verified_link,
-                ),
-                ingest_result=ingest_result,
-            )
-
-        if not ingest_result.accepted:
-            return SnapshotUploadResponse(
-                response=AssistantResponse(
-                    message=ingest_result.reason,
-                    wrote_state=False,
-                    queue_size=q_size,
-                    csv_link=verified_link,
-                ),
-                ingest_result=ingest_result,
-            )
-
-        if current_active is not None and candidate.sha256 == current_active.sha256:
-            return SnapshotUploadResponse(
-                response=AssistantResponse(
-                    message=(
-                        f"Снимок {current_active.snapshot_id} совпадает \u0441 "
-                        "текущим активным снимком; повторная индексация не требуется."
+            if ingest_result.needs_chronology_choice:
+                return SnapshotUploadResponse(
+                    response=AssistantResponse(
+                        message=ingest_result.reason,
+                        wrote_state=False,
+                        needs_clarification=True,
+                        queue_size=q_size,
+                        csv_link=verified_link,
                     ),
-                    wrote_state=False,
-                    queue_size=q_size,
-                    csv_link=verified_link,
-                ),
+                    ingest_result=ingest_result,
+                )
+
+            if not ingest_result.accepted:
+                return SnapshotUploadResponse(
+                    response=AssistantResponse(
+                        message=ingest_result.reason,
+                        wrote_state=False,
+                        queue_size=q_size,
+                        csv_link=verified_link,
+                    ),
+                    ingest_result=ingest_result,
+                )
+
+            if current_active is not None and candidate.sha256 == current_active.sha256:
+                return SnapshotUploadResponse(
+                    response=AssistantResponse(
+                        message=(
+                            f"Снимок {current_active.snapshot_id} совпадает \u0441 "
+                            "текущим активным снимком; повторная индексация не "
+                            "требуется."
+                        ),
+                        wrote_state=False,
+                        queue_size=q_size,
+                        csv_link=verified_link,
+                    ),
+                    ingest_result=ingest_result,
+                )
+
+            return self._commit_accepted_snapshot(
+                state=state,
+                db_path=db_path,
+                candidate=candidate,
                 ingest_result=ingest_result,
+                cached_backup=cached_backup,
+                now=ts,
             )
 
-        return self._commit_accepted_snapshot(
-            state=state,
-            db_path=db_path,
-            candidate=candidate,
-            ingest_result=ingest_result,
-            now=ts,
-        )
+        return self._run_with_optimistic_retry(_attempt)
 
-    def _commit_accepted_snapshot(
-        self,
+    @staticmethod
+    def _reconcile_exports_with_snapshot(
+        exports: Sequence[ExportRecord],
         *,
+        pre_cards: Sequence[QueueCard],
+        reconcile_result: ReconcileResult,
+    ) -> tuple[ExportRecord, ...]:
+        cards_by_id = {c.card_id: c for c in pre_cards}
+        reconciled_vids: set[str] = set()
+        superseded_vids: set[str] = set()
+
+        for card_id in reconcile_result.matched_card_ids:
+            card = cards_by_id.get(card_id)
+            if card is not None:
+                reconciled_vids.add(card.current_version.version_id)
+
+        for card_id, old_vid in reconcile_result.old_version_matched_routed_to_review:
+            reconciled_vids.add(old_vid)
+            card = cards_by_id.get(card_id)
+            if card is not None and card.current_version.version_id != old_vid:
+                superseded_vids.add(card.current_version.version_id)
+
+        if not reconciled_vids and not superseded_vids:
+            return tuple(exports)
+
+        updated: list[ExportRecord] = []
+        for exp in exports:
+            updates: dict[str, ExportItemStatus] = {}
+            for item in exp.items:
+                vid = item.version_id
+                if vid in superseded_vids:
+                    updates[vid] = ExportItemStatus.SUPERSEDED_TO_REVIEW
+                elif (
+                    vid in reconciled_vids
+                    and exp.status_for_version(vid) is not ExportItemStatus.CONFIRMED
+                ):
+                    updates[vid] = ExportItemStatus.RECONCILED_BY_SNAPSHOT
+            updated.append(_update_export_item_statuses(exp, updates))
+        return tuple(updated)
+
+    @staticmethod
+    def _merge_snapshot_findings(
         state: WorkspaceState,
-        db_path: Path,
-        candidate: SnapshotRecord,
-        ingest_result: SnapshotIngestResult,
-        now: datetime,
-    ) -> SnapshotUploadResponse:
-        accepted_snap, new_snapshots = self._persist_snapshot_backup(
-            state, db_path, candidate
-        )
-        final_ingest = self._rebind_ingest_snapshot(ingest_result, accepted_snap)
-        reconcile_result = reconcile_queue_with_snapshot(
-            state.cards, state.exports, accepted_snap, now=now
-        )
+        accepted_snap: SnapshotRecord,
+        reconcile_result: ReconcileResult,
+    ) -> tuple[ReviewFinding, ...]:
         reconciled_findings = reconcile_review_decisions_with_snapshot(
             state.review_findings, accepted_snap, queue_cards=state.cards
         )
         existing_fids = {f.finding_id for f in reconciled_findings}
-        merged_findings = (
+        return (
             *reconciled_findings,
             *(
                 f
                 for f in reconcile_result.new_review_findings
                 if f.finding_id not in existing_fids
             ),
+        )
+
+    def _commit_accepted_snapshot(  # ruff: ignore[too-many-parameters]
+        self,
+        *,
+        state: WorkspaceState,
+        db_path: Path,
+        candidate: SnapshotRecord,
+        ingest_result: SnapshotIngestResult,
+        cached_backup: list[DriveResource],
+        now: datetime,
+    ) -> SnapshotUploadResponse:
+        accepted_snap, new_snapshots = self._persist_snapshot_backup(
+            state, db_path, candidate, cached_backup=cached_backup
+        )
+        final_ingest = self._rebind_ingest_snapshot(ingest_result, accepted_snap)
+        reconcile_result = reconcile_queue_with_snapshot(
+            state.cards, state.exports, accepted_snap, now=now
+        )
+        updated_exports = self._reconcile_exports_with_snapshot(
+            state.exports, pre_cards=state.cards, reconcile_result=reconcile_result
+        )
+        merged_findings = self._merge_snapshot_findings(
+            state, accepted_snap, reconcile_result
         )
         entry = HistoryEntry(
             operation_id=f"snap-{accepted_snap.snapshot_id}-{uuid4().hex[:8]}",
@@ -3397,10 +4233,12 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 ),
                 cards=reconcile_result.updated_cards,
                 vocabulary=accepted_snap.cards,
+                exports=updated_exports,
                 history=(*state.history, entry),
                 review_findings=merged_findings,
                 snapshots=new_snapshots,
-            )
+            ),
+            expected_revision=state.revision,
         )
         csv_link, csv_stale, warnings = _write_csv_or_mark_stale(
             self.backend, committed
@@ -3429,16 +4267,25 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         )
 
     def _persist_snapshot_backup(
-        self, state: WorkspaceState, db_path: Path, candidate: SnapshotRecord
+        self,
+        state: WorkspaceState,
+        db_path: Path,
+        candidate: SnapshotRecord,
+        *,
+        cached_backup: list[DriveResource],
     ) -> tuple[SnapshotRecord, tuple[SnapshotRecord, ...]]:
         existing_same = next(
             (s for s in state.snapshots if s.sha256 == candidate.sha256), None
         )
         if existing_same is not None:
             return existing_same, state.snapshots
-        backup_res = self.backend.save_backup_copy(
-            db_path.name, db_path.read_bytes(), owner=self.owner
-        )
+        if not cached_backup:
+            cached_backup.append(
+                self.backend.save_backup_copy(
+                    db_path.name, db_path.read_bytes(), owner=self.owner
+                )
+            )
+        backup_res = cached_backup[0]
         accepted = replace(candidate, file_id=backup_res.resource_id)
         return accepted, (*state.snapshots, accepted)
 
@@ -3465,57 +4312,73 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         now: datetime | None = None,
     ) -> AssistantResponse:
         ts = _resolve_now(now)
-        state = self.backend.load_state()
-        q_size = _queue_size(state)
-        link = self.backend.get_verified_csv_link()
-        remaining, trashed = apply_rotation_decision(
-            state.snapshots, proposal, confirmed=confirmed
-        )
-        if not confirmed or trashed is None:
+        trashed_done = False
+
+        def _attempt() -> AssistantResponse:
+            nonlocal trashed_done
+            state = self.backend.load_state()
+            q_size = _queue_size(state)
+            link = self.backend.get_verified_csv_link()
+            remaining, trashed = apply_rotation_decision(
+                state.snapshots, proposal, confirmed=confirmed
+            )
+            if not confirmed or trashed is None:
+                return AssistantResponse(
+                    message="Ротация бэкапов отменена; все резервные копии сохранены.",
+                    wrote_state=False,
+                    queue_size=q_size,
+                    csv_link=link,
+                )
+
+            if not trashed_done:
+                self.backend.trash_backup_copy(trashed.file_id, confirmed=True)
+                trashed_done = True
+            entry = HistoryEntry(
+                operation_id=f"rotate-{trashed.snapshot_id}-{uuid4().hex[:8]}",
+                action=HistoryAction.SNAPSHOT_ROTATE,
+                timestamp=ts,
+                chat_id=self.chat_id,
+                summary=(
+                    f"Перемещена \u0432 корзину старая резервная копия "
+                    f"{trashed.filename}."
+                ),
+            )
+            self.backend.commit_state(
+                replace(state, snapshots=remaining, history=(*state.history, entry)),
+                expected_revision=state.revision,
+            )
             return AssistantResponse(
-                message="Ротация бэкапов отменена; все резервные копии сохранены.",
-                wrote_state=False,
+                message=(
+                    f"Резервная копия «{trashed.filename}» перемещена \u0432 корзину; "
+                    f"сохранено {len(remaining)} копий."
+                ),
+                wrote_state=True,
                 queue_size=q_size,
                 csv_link=link,
             )
 
-        self.backend.trash_backup_copy(trashed.file_id, confirmed=True)
-        entry = HistoryEntry(
-            operation_id=f"rotate-{trashed.snapshot_id}-{uuid4().hex[:8]}",
-            action=HistoryAction.SNAPSHOT_ROTATE,
-            timestamp=ts,
-            chat_id=self.chat_id,
-            summary=(
-                f"Перемещена \u0432 корзину старая резервная копия {trashed.filename}."
-            ),
-        )
-        self.backend.commit_state(
-            replace(state, snapshots=remaining, history=(*state.history, entry))
-        )
-        return AssistantResponse(
-            message=(
-                f"Резервная копия «{trashed.filename}» перемещена \u0432 корзину; "
-                f"сохранено {len(remaining)} копий."
-            ),
-            wrote_state=True,
-            queue_size=q_size,
-            csv_link=link,
-        )
+        return self._run_with_optimistic_retry(_attempt)
 
     def run_review(self, *, now: datetime | None = None) -> tuple[ReviewFinding, ...]:
         ts = _resolve_now(now)
-        state = self.backend.load_state()
-        active_snap = _require_active_snapshot(state)
-        findings = run_deep_review(
-            active_snap, existing_findings=state.review_findings, now=ts
-        )
-        snap_ids = {c.reword_id for c in active_snap.cards}
-        carried_external = tuple(
-            f for f in state.review_findings if f.card_ref not in snap_ids
-        )
-        merged = (*carried_external, *findings)
-        self.backend.commit_state(replace(state, review_findings=merged))
-        return merged
+
+        def _attempt() -> tuple[ReviewFinding, ...]:
+            state = self.backend.load_state()
+            active_snap = _require_active_snapshot(state)
+            findings = run_deep_review(
+                active_snap, existing_findings=state.review_findings, now=ts
+            )
+            snap_ids = {c.reword_id for c in active_snap.cards}
+            carried_external = tuple(
+                f for f in state.review_findings if f.card_ref not in snap_ids
+            )
+            merged = (*carried_external, *findings)
+            self.backend.commit_state(
+                replace(state, review_findings=merged), expected_revision=state.revision
+            )
+            return merged
+
+        return self._run_with_optimistic_retry(_attempt)
 
     def get_review_page(
         self,
@@ -3539,39 +4402,45 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> ReviewDecisionResult:
         ts = _resolve_now(now)
         op_id = _new_op_id("review-decision", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        if operation_id is not None and _find_history_entry(state, operation_id):
-            existing_f = next(
-                (f for f in state.review_findings if f.finding_id == finding_id), None
-            )
-            if existing_f is not None:
-                return ReviewDecisionResult(
-                    finding=existing_f,
-                    updated_findings=state.review_findings,
-                    manual_edit_instruction=None,
-                    applied_in_reword=False,
-                )
 
-        result = decide_review_finding(
-            state.review_findings, finding_id, decision=decision
-        )
-        entry = HistoryEntry(
-            operation_id=op_id,
-            action=HistoryAction.REVIEW_DECISION,
-            timestamp=ts,
-            chat_id=self.chat_id,
-            summary=f"Решение по замечанию {finding_id}: {decision.value}.",
-            card_id=result.finding.card_ref,
-            version_id=result.finding.card_version_ref,
-        )
-        self.backend.commit_state(
-            replace(
-                state,
-                review_findings=result.updated_findings,
-                history=(*state.history, entry),
+        def _attempt() -> ReviewDecisionResult:
+            state = self.backend.load_state()
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                existing_f = next(
+                    (f for f in state.review_findings if f.finding_id == finding_id),
+                    None,
+                )
+                if existing_f is not None:
+                    return ReviewDecisionResult(
+                        finding=existing_f,
+                        updated_findings=state.review_findings,
+                        manual_edit_instruction=None,
+                        applied_in_reword=False,
+                    )
+
+            result = decide_review_finding(
+                state.review_findings, finding_id, decision=decision
             )
-        )
-        return result
+            entry = HistoryEntry(
+                operation_id=op_id,
+                action=HistoryAction.REVIEW_DECISION,
+                timestamp=ts,
+                chat_id=self.chat_id,
+                summary=f"Решение по замечанию {finding_id}: {decision.value}.",
+                card_id=result.finding.card_ref,
+                version_id=result.finding.card_version_ref,
+            )
+            self.backend.commit_state(
+                replace(
+                    state,
+                    review_findings=result.updated_findings,
+                    history=(*state.history, entry),
+                ),
+                expected_revision=state.revision,
+            )
+            return result
+
+        return self._run_with_optimistic_retry(_attempt)
 
     def get_activity(self) -> ActivityReport:
         state = self.backend.load_state()
@@ -3612,56 +4481,62 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> AssistantResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("ignore", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        q_size = _queue_size(state)
-        link = self.backend.get_verified_csv_link()
-        if operation_id is not None and _find_history_entry(state, operation_id):
+
+        def _attempt() -> AssistantResponse:
+            state = self.backend.load_state()
+            q_size = _queue_size(state)
+            link = self.backend.get_verified_csv_link()
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                return AssistantResponse(
+                    message="Исключение значения уже сохранено ранее.",
+                    wrote_state=False,
+                    queue_size=q_size,
+                    csv_link=link,
+                )
+
+            unit_key = canonicalize_unit_key(expression, part_of_speech, sense_key)
+            if any(ign.unit_key == unit_key for ign in state.ignored):
+                return AssistantResponse(
+                    message=f"Значение «{expression}» ({sense_key}) уже исключено.",
+                    wrote_state=False,
+                    queue_size=q_size,
+                    csv_link=link,
+                )
+
+            ignored_item = IgnoredSense(
+                unit_key=unit_key,
+                expression=expression.strip(),
+                sense_key=sense_key.strip(),
+                reason=sanitize_context_text(reason)
+                or "Исключено по просьбе пользователя",
+                created_at=ts,
+            )
+            entry = HistoryEntry(
+                operation_id=op_id,
+                action=HistoryAction.IGNORE,
+                timestamp=ts,
+                chat_id=self.chat_id,
+                summary=f"Исключено из рекомендаций «{expression}» ({sense_key}).",
+            )
+            self.backend.commit_state(
+                replace(
+                    state,
+                    ignored=(*state.ignored, ignored_item),
+                    history=(*state.history, entry),
+                ),
+                expected_revision=state.revision,
+            )
             return AssistantResponse(
-                message="Исключение значения уже сохранено ранее.",
-                wrote_state=False,
+                message=(
+                    f"Значение «{expression}» ({sense_key}) исключено из "
+                    "будущих рекомендаций."
+                ),
+                wrote_state=True,
                 queue_size=q_size,
                 csv_link=link,
             )
 
-        unit_key = canonicalize_unit_key(expression, part_of_speech, sense_key)
-        if any(ign.unit_key == unit_key for ign in state.ignored):
-            return AssistantResponse(
-                message=f"Значение «{expression}» ({sense_key}) уже исключено.",
-                wrote_state=False,
-                queue_size=q_size,
-                csv_link=link,
-            )
-
-        ignored_item = IgnoredSense(
-            unit_key=unit_key,
-            expression=expression.strip(),
-            sense_key=sense_key.strip(),
-            reason=sanitize_context_text(reason) or "Исключено по просьбе пользователя",
-            created_at=ts,
-        )
-        entry = HistoryEntry(
-            operation_id=op_id,
-            action=HistoryAction.IGNORE,
-            timestamp=ts,
-            chat_id=self.chat_id,
-            summary=f"Исключено из рекомендаций «{expression}» ({sense_key}).",
-        )
-        self.backend.commit_state(
-            replace(
-                state,
-                ignored=(*state.ignored, ignored_item),
-                history=(*state.history, entry),
-            )
-        )
-        return AssistantResponse(
-            message=(
-                f"Значение «{expression}» ({sense_key}) исключено из "
-                "будущих рекомендаций."
-            ),
-            wrote_state=True,
-            queue_size=q_size,
-            csv_link=link,
-        )
+        return self._run_with_optimistic_retry(_attempt)
 
     def analyze_speech(
         self,
@@ -3684,31 +4559,36 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             return observations
 
         op_id = _new_op_id("speech", self.chat_id, operation_id)
-        state = self.backend.load_state()
-        if operation_id is not None and _find_history_entry(state, operation_id):
-            return observations
 
-        existing_ids = {obs.observation_id for obs in state.speech_observations}
-        new_obs = tuple(
-            obs for obs in observations if obs.observation_id not in existing_ids
-        )
-        if not new_obs:
-            return observations
+        def _attempt() -> tuple[SpeechObservation, ...]:
+            state = self.backend.load_state()
+            if operation_id is not None and _find_history_entry(state, operation_id):
+                return observations
 
-        entry = HistoryEntry(
-            operation_id=op_id,
-            action=HistoryAction.SPEECH_OBSERVATION,
-            timestamp=ts,
-            chat_id=self.chat_id,
-            summary=(
-                f"Сохранены наблюдения \u043e\u0431 активной речи ({len(new_obs)})."
-            ),
-        )
-        self.backend.commit_state(
-            replace(
-                state,
-                speech_observations=(*state.speech_observations, *new_obs),
-                history=(*state.history, entry),
+            existing_ids = {obs.observation_id for obs in state.speech_observations}
+            new_obs = tuple(
+                obs for obs in observations if obs.observation_id not in existing_ids
             )
-        )
-        return observations
+            if not new_obs:
+                return observations
+
+            entry = HistoryEntry(
+                operation_id=op_id,
+                action=HistoryAction.SPEECH_OBSERVATION,
+                timestamp=ts,
+                chat_id=self.chat_id,
+                summary=(
+                    f"Сохранены наблюдения \u043e\u0431 активной речи ({len(new_obs)})."
+                ),
+            )
+            self.backend.commit_state(
+                replace(
+                    state,
+                    speech_observations=(*state.speech_observations, *new_obs),
+                    history=(*state.history, entry),
+                ),
+                expected_revision=state.revision,
+            )
+            return observations
+
+        return self._run_with_optimistic_retry(_attempt)

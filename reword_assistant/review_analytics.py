@@ -30,6 +30,14 @@ from reword_assistant.models import (
     SpeechObservation,
 )
 from reword_assistant.snapshots import SnapshotDiff, compare_snapshots
+from reword_assistant.text_matching import (
+    deduplicate_reword_cards,
+    infer_pos_hint,
+    is_placeholder_translation,
+    match_case,
+    normalize_text,
+    ru_texts_overlap,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -62,12 +70,7 @@ _MIN_MIXED_SENSES = 3
 _MIN_PAIR_PARTS = 2
 _MIN_GAP_DAYS = 2
 _DEFAULT_STALE_DAYS = 14
-_MIN_RU_WORD_LEN = 3
 _MIN_STEM_PREFIX = 4
-_MEDIUM_WORD_LEN = 5
-_LONG_WORD_LEN = 7
-
-_CYR_LOWER = r"\u0430-\u044f\u0451"
 
 _GOVERNANCE_CORRECTIONS: dict[str, tuple[str, str]] = {
     "to struggle something": (
@@ -179,15 +182,6 @@ _LOW_UTILITY_P4_WORDS: frozenset[str] = frozenset({
     "grandiloquent",
 })
 
-_PLACEHOLDER_TRANSLATIONS: frozenset[str] = frozenset({
-    "",
-    "-",
-    "...",
-    "???",
-    "todo",
-    "tbd",
-})
-
 _PLACEHOLDER_EXAMPLES: frozenset[str] = frozenset({
     "example",
     "test",
@@ -234,44 +228,6 @@ _FILLER_TOKENS: frozenset[str] = frozenset({
     "my",
     "your",
 })
-
-_RU_STOPWORDS: frozenset[str] = frozenset({
-    "как",
-    "для",
-    "при",
-    "под",
-    "над",
-    "или",
-    "что",
-    "это",
-    "быть",
-    "кем",
-    "чем",
-    "себя",
-    "свой",
-    "очень",
-    "ещё",
-    "еще",
-    "раз",
-})
-
-_RU_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
-    frozenset({"отлож", "отклад", "перенес", "отсроч"}),
-    frozenset({"выясн", "разобр", "поня", "реш"}),
-    frozenset({"недост", "минус", "изъян"}),
-    frozenset({"справедл", "честн"}),
-    frozenset({"светл", "белокур"}),
-    frozenset({"забр", "заех", "подвез"}),
-    frozenset({"успеш", "удачн", "слож", "получ"}),
-    frozenset({"управ", "руковод", "вест"}),
-    frozenset({"оплат", "погас", "закры"}),
-    frozenset({"урегул", "разреш", "улад"}),
-    frozenset({"провер", "перепровер", "осмотр", "свер"}),
-    frozenset({"взим", "спис", "плат", "\u0441\u0431\u043e\u0440", "деньг"}),
-    frozenset({"заряд", "аккумулятор", "батар"}),
-    frozenset({"обвин", "предъяв"}),
-    frozenset({"цвет", "оттен", "окрас"}),
-)
 
 _PRIORITY_ORDER: dict[Priority, int] = {
     Priority.P1: 0,
@@ -472,67 +428,6 @@ def _to_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
-def _normalize_text(text: str) -> str:
-    return " ".join(text.strip().lower().split())
-
-
-def _ru_stem(word: str) -> str:
-    norm = word.lower().replace("ё", "\u0435")
-    if len(norm) >= _LONG_WORD_LEN:
-        return norm[:_MEDIUM_WORD_LEN]
-    if len(norm) >= _MEDIUM_WORD_LEN:
-        return norm[:_MIN_STEM_PREFIX]
-    return norm
-
-
-def _ru_tokens(text: str) -> set[str]:
-    lowered = text.lower().replace("ё", "\u0435")
-    tokens: set[str] = set()
-    for match in re.finditer(rf"[{_CYR_LOWER}]+", lowered):
-        word = match.group(0)
-        if len(word) < _MIN_RU_WORD_LEN or word in _RU_STOPWORDS:
-            continue
-        tokens.add(_ru_stem(word))
-    return tokens
-
-
-def _tokens_match(tok_a: str, tok_b: str) -> bool:
-    if tok_a == tok_b:
-        return True
-    if (
-        tok_a[:_MIN_STEM_PREFIX] == tok_b[:_MIN_STEM_PREFIX]
-        and min(len(tok_a), len(tok_b)) >= _MIN_STEM_PREFIX
-    ):
-        return True
-    for group in _RU_SYNONYM_GROUPS:
-        a_in = any(tok_a.startswith(stem) or stem.startswith(tok_a) for stem in group)
-        b_in = any(tok_b.startswith(stem) or stem.startswith(tok_b) for stem in group)
-        if a_in and b_in:
-            return True
-    return False
-
-
-def _ru_texts_overlap(left: str, right: str) -> bool:
-    left_tokens = _ru_tokens(left)
-    right_tokens = _ru_tokens(right)
-    if not left_tokens or not right_tokens:
-        return False
-    return any(
-        _tokens_match(tok_a, tok_b) for tok_a in left_tokens for tok_b in right_tokens
-    )
-
-
-def _deduplicate_cards(cards: Sequence[ReWordCard]) -> tuple[ReWordCard, ...]:
-    seen_ids: set[str] = set()
-    unique: list[ReWordCard] = []
-    for card in cards:
-        if card.reword_id in seen_ids:
-            continue
-        seen_ids.add(card.reword_id)
-        unique.append(card)
-    return tuple(unique)
-
-
 def _get_card_field(card: ReWordCard, field_name: str) -> str | None:
     mapping = {
         "study_form": card.payload.study_form,
@@ -559,27 +454,16 @@ def _normalize_expression_base(expression: str) -> str:
     return " ".join(words)
 
 
-def _infer_pos_hint(study_form: str) -> str:
-    lower = _normalize_text(study_form)
-    if "\u2026" in lower or "..." in lower:
-        return "grammar"
-    if lower.startswith("to "):
-        return "verb"
-    if lower.startswith(("a ", "an ")):
-        return "noun"
-    return "unknown"
-
-
 def _pos_compatible(left_form: str, right_form: str) -> bool:
-    left_hint = _infer_pos_hint(left_form)
-    right_hint = _infer_pos_hint(right_form)
+    left_hint = infer_pos_hint(left_form)
+    right_hint = infer_pos_hint(right_form)
     if left_hint == "unknown" or right_hint == "unknown":
         return True
     return left_hint == right_hint
 
 
 def _clean_expression_for_lookup(study_form: str) -> str:
-    lower = _normalize_text(study_form)
+    lower = normalize_text(study_form)
     if lower in _GOVERNANCE_CORRECTIONS:
         return _GOVERNANCE_CORRECTIONS[lower][0]
     if lower in TYPO_CORRECTIONS:
@@ -608,7 +492,7 @@ def _estimate_card_priority_and_cefr(card: ReWordCard) -> tuple[Priority, CefrLe
     ):
         chosen_key = prepared.sense_options[0].sense_key
         for option in prepared.sense_options:
-            if _ru_texts_overlap(option.translation_ru, card.payload.translation_ru):
+            if ru_texts_overlap(option.translation_ru, card.payload.translation_ru):
                 chosen_key = option.sense_key
                 break
         resolved = prepare_study_card(
@@ -644,7 +528,7 @@ def _lookup_lexicon_payload(card: ReWordCard) -> tuple[str, str, str] | None:
     ):
         chosen_key = prepared.sense_options[0].sense_key
         for option in prepared.sense_options:
-            if _ru_texts_overlap(option.translation_ru, card.payload.translation_ru):
+            if ru_texts_overlap(option.translation_ru, card.payload.translation_ru):
                 chosen_key = option.sense_key
                 break
         prepared = prepare_study_card(
@@ -690,7 +574,7 @@ def select_review_scope(snapshot: SnapshotRecord) -> tuple[ReWordCard, ...]:
         for card in snapshot.cards
         if card.is_custom or card.is_gpt or card.has_history
     ]
-    return _deduplicate_cards(scoped)
+    return deduplicate_reword_cards(scoped)
 
 
 def _make_finding(  # ruff: ignore[too-many-parameters]
@@ -725,19 +609,11 @@ def _make_finding(  # ruff: ignore[too-many-parameters]
     )
 
 
-def _match_case(source: str, target: str) -> str:
-    if source.isupper():
-        return target.upper()
-    if source[:1].isupper():
-        return target[:1].upper() + target[1:]
-    return target
-
-
 def _check_study_form_grammar(
     card: ReWordCard, version_ref: str, study_priority: Priority, now: datetime
 ) -> ReviewFinding | None:
     raw = card.payload.study_form.strip()
-    lower = _normalize_text(raw)
+    lower = normalize_text(raw)
 
     if lower in _GOVERNANCE_CORRECTIONS:
         suggested, reason = _GOVERNANCE_CORRECTIONS[lower]
@@ -756,7 +632,7 @@ def _check_study_form_grammar(
         )
 
     if lower in TYPO_CORRECTIONS:
-        suggested = _match_case(raw, TYPO_CORRECTIONS[lower])
+        suggested = match_case(raw, TYPO_CORRECTIONS[lower])
         return _make_finding(
             card,
             version_ref,
@@ -777,7 +653,7 @@ def _check_study_form_grammar(
     for token in tokens:
         low_tok = token.lower()
         if low_tok in TYPO_CORRECTIONS:
-            fixed_tokens.append(_match_case(token, TYPO_CORRECTIONS[low_tok]))
+            fixed_tokens.append(match_case(token, TYPO_CORRECTIONS[low_tok]))
             typo_found = True
         else:
             fixed_tokens.append(token)
@@ -804,8 +680,8 @@ def _check_translation_critical(
     card: ReWordCard, version_ref: str, study_priority: Priority, now: datetime
 ) -> ReviewFinding | None:
     tr = card.payload.translation_ru
-    tr_norm = _normalize_text(tr)
-    if tr_norm in _PLACEHOLDER_TRANSLATIONS:
+    tr_norm = normalize_text(tr)
+    if is_placeholder_translation(tr):
         return _make_finding(
             card,
             version_ref,
@@ -820,7 +696,7 @@ def _check_translation_critical(
             created_at=now,
         )
 
-    form_lower = _normalize_text(card.payload.study_form)
+    form_lower = normalize_text(card.payload.study_form)
     if "it takes" in form_lower and any(cue in tr_norm for cue in _PAST_RU_CUES):
         suggested = (
             "\u0423 меня уходит\u2026"
@@ -982,9 +858,9 @@ def _check_single_example(
         return tuple(results)
 
     words = en_stripped.split()
-    norm_en = _normalize_text(en_stripped).strip(".!?")
+    norm_en = normalize_text(en_stripped).strip(".!?")
     is_placeholder = norm_en in _PLACEHOLDER_EXAMPLES
-    is_verbatim = norm_en == _normalize_text(card.payload.study_form).strip(".!?")
+    is_verbatim = norm_en == normalize_text(card.payload.study_form).strip(".!?")
     unrelated = not _example_relates_to_expression(card.payload.study_form, en_stripped)
 
     if is_placeholder or len(words) < _MIN_EXAMPLE_WORDS or is_verbatim or unrelated:
@@ -1073,7 +949,7 @@ def _check_translation_quality(
 ) -> ReviewFinding | None:
     tr = card.payload.translation_ru
     sense_parts = _split_non_empty(tr, r"[^;/]+")
-    has_mixed_pair = len(sense_parts) == _MIN_PAIR_PARTS and not _ru_texts_overlap(
+    has_mixed_pair = len(sense_parts) == _MIN_PAIR_PARTS and not ru_texts_overlap(
         sense_parts[0], sense_parts[1]
     )
     if len(sense_parts) >= _MIN_MIXED_SENSES or has_mixed_pair:
@@ -1176,7 +1052,7 @@ def _find_duplicate_findings(
             for primary in kept:
                 if _pos_compatible(
                     primary.payload.study_form, candidate.payload.study_form
-                ) and _ru_texts_overlap(
+                ) and ru_texts_overlap(
                     primary.payload.translation_ru, candidate.payload.translation_ru
                 ):
                     matched_primary = primary
@@ -1267,20 +1143,20 @@ def _resolve_matched_finding(
         return replace(finding, decision=prev.decision)
 
     curr_val = _get_card_field(card, finding.field_name) or ""
-    if prev.decision is ReviewDecisionStatus.APPROVED and _normalize_text(
+    if prev.decision is ReviewDecisionStatus.APPROVED and normalize_text(
         curr_val
-    ) == _normalize_text(prev.suggested_text):
+    ) == normalize_text(prev.suggested_text):
         return replace(
             prev, card_version_ref=new_vref, decision=ReviewDecisionStatus.APPLIED
         )
     if prev.decision in {
         ReviewDecisionStatus.APPROVED,
         ReviewDecisionStatus.REJECTED,
-    } and _normalize_text(curr_val) == _normalize_text(prev.original_text):
+    } and normalize_text(curr_val) == normalize_text(prev.original_text):
         return replace(finding, decision=prev.decision)
-    if prev.decision is ReviewDecisionStatus.APPLIED and _normalize_text(
+    if prev.decision is ReviewDecisionStatus.APPLIED and normalize_text(
         curr_val
-    ) == _normalize_text(prev.suggested_text):
+    ) == normalize_text(prev.suggested_text):
         return replace(prev, card_version_ref=new_vref)
     return finding
 
@@ -1292,17 +1168,17 @@ def _carry_forward_unmatched_finding(
     result: ReviewFinding | None = None
     if field_val is not None:
         if prev.decision is ReviewDecisionStatus.APPROVED:
-            if _normalize_text(field_val) == _normalize_text(prev.suggested_text):
+            if normalize_text(field_val) == normalize_text(prev.suggested_text):
                 result = replace(
                     prev,
                     card_version_ref=new_vref,
                     decision=ReviewDecisionStatus.APPLIED,
                 )
-            elif _normalize_text(field_val) == _normalize_text(prev.original_text):
+            elif normalize_text(field_val) == normalize_text(prev.original_text):
                 result = replace(prev, card_version_ref=new_vref)
-        elif prev.decision is ReviewDecisionStatus.APPLIED and _normalize_text(
+        elif prev.decision is ReviewDecisionStatus.APPLIED and normalize_text(
             field_val
-        ) == _normalize_text(prev.suggested_text):
+        ) == normalize_text(prev.suggested_text):
             result = replace(prev, card_version_ref=new_vref)
         elif (
             prev.decision is ReviewDecisionStatus.REJECTED
@@ -1520,8 +1396,8 @@ def decide_review_finding(
 
 
 def _reason_mentions_study_form(reason: str, study_form: str) -> bool:
-    norm_form = _normalize_text(study_form)
-    norm_reason = _normalize_text(reason)
+    norm_form = normalize_text(study_form)
+    norm_reason = normalize_text(reason)
     if not norm_form or not norm_reason:
         return False
     if norm_form[-1].isalnum():
@@ -1545,7 +1421,7 @@ def _resolve_snapshot_candidates_for_finding(
 
     q_card = queue_by_id.get(finding.card_ref)
     if q_card is not None:
-        norm_form = _normalize_text(q_card.current_version.payload.study_form)
+        norm_form = normalize_text(q_card.current_version.payload.study_form)
         return tuple(snap_by_form.get(norm_form, ()))
 
     if not queue_by_id:
@@ -1575,7 +1451,7 @@ def reconcile_review_decisions_with_snapshot(
     cards_by_id = {card.reword_id: card for card in snapshot.cards}
     snap_by_form: dict[str, list[ReWordCard]] = {}
     for card in snapshot.cards:
-        snap_by_form.setdefault(_normalize_text(card.payload.study_form), []).append(
+        snap_by_form.setdefault(normalize_text(card.payload.study_form), []).append(
             card
         )
     queue_by_id = {card.card_id: card for card in queue_cards}
@@ -1597,10 +1473,10 @@ def reconcile_review_decisions_with_snapshot(
             reconciled.append(finding)
             continue
 
-        suggested_norm = _normalize_text(finding.suggested_text)
+        suggested_norm = normalize_text(finding.suggested_text)
         matched = any(
             (field_val := _get_card_field(snap_card, finding.field_name)) is not None
-            and _normalize_text(field_val) == suggested_norm
+            and normalize_text(field_val) == suggested_norm
             for snap_card in candidates
         )
         if matched:
@@ -1697,7 +1573,7 @@ def compute_activity_report(
         ``ActivityReport`` derived strictly from verified snapshot records.
 
     """
-    unique_cards = _deduplicate_cards(snapshot.cards)
+    unique_cards = deduplicate_reword_cards(snapshot.cards)
     scoped_cards = select_review_scope(snapshot)
     summary = _summarize_events_and_goals(snapshot)
 
@@ -1758,7 +1634,7 @@ def compute_oxford_coverage(
         ``OxfordCoverage`` with explicit numerator, denominator, and disclaimer.
 
     """
-    unique_cards = _deduplicate_cards(snapshot.cards)
+    unique_cards = deduplicate_reword_cards(snapshot.cards)
     in_category = [card for card in unique_cards if category_name in card.categories]
     studied_count = sum(
         1 for card in in_category if card.has_history or card.event_count > 0
@@ -1788,7 +1664,7 @@ def _resolve_card_unit_and_sense(card: ReWordCard) -> tuple[str | None, str | No
         and prepared.sense_options
     ):
         for option in prepared.sense_options:
-            if _ru_texts_overlap(option.translation_ru, card.payload.translation_ru):
+            if ru_texts_overlap(option.translation_ru, card.payload.translation_ru):
                 resolved = prepare_study_card(
                     CardDraftRequest(
                         raw_expression=lookup_expr,
@@ -1833,7 +1709,7 @@ def _is_sense_ignored_for_card(
                 and probe.metadata is not None
                 and probe.metadata.linguistics.sense_key == rule.sense_key
             ):
-                if _ru_texts_overlap(
+                if ru_texts_overlap(
                     probe.payload.translation_ru, card.payload.translation_ru
                 ):
                     return True
@@ -1841,7 +1717,7 @@ def _is_sense_ignored_for_card(
 
             if (
                 rule.sense_key.lower() in card.payload.translation_ru.lower()
-                or _ru_texts_overlap(rule.reason, card.payload.translation_ru)
+                or ru_texts_overlap(rule.reason, card.payload.translation_ru)
                 or rule.sense_key.lower() in {"general", "default"}
             ):
                 return True
@@ -1917,7 +1793,7 @@ def build_recommendations(  # ruff: ignore[too-many-parameters]
     low_priority_items: list[RecommendationItem] = []
     studied_bases: set[str] = set()
 
-    for card in _deduplicate_cards(snapshot.cards):
+    for card in deduplicate_reword_cards(snapshot.cards):
         if card.has_history or card.event_count > 0 or card.is_custom or card.is_gpt:
             studied_bases.add(_normalize_expression_base(card.payload.study_form))
 

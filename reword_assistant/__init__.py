@@ -1,4 +1,5 @@
 from reword_assistant.assistant import (
+    CURRENT_QUEUE_EXPORT_ID,
     AddCardResponse,
     AssistantResponse,
     BatchAddResponse,
@@ -8,6 +9,7 @@ from reword_assistant.assistant import (
     ReWordAssistant,
     SnapshotUploadResponse,
 )
+from reword_assistant.cli import main as cli_main, run_cli
 from reword_assistant.csv_codec import (
     CSV_FIELD_COUNT,
     CsvFormatError,
@@ -15,6 +17,22 @@ from reword_assistant.csv_codec import (
     parse_cards,
     serialize_cards,
     validate_card_payload,
+)
+from reword_assistant.google_drive import (
+    GoogleDriveSheetsBackend,
+    HttpRequest,
+    HttpResponse,
+    HttpTransport,
+    UrllibHttpTransport,
+)
+from reword_assistant.json_codec import (
+    JsonSyntaxError,
+    JsonValue,
+    expect_array,
+    expect_int,
+    expect_object,
+    expect_str,
+    parse_json,
 )
 from reword_assistant.linguistics import (
     IRREGULAR_VERB_FORMS,
@@ -28,6 +46,7 @@ from reword_assistant.linguistics import (
     SenseOption,
     SourceDocument,
     SourceExtractionResult,
+    SuppliedCardDraft,
     canonicalize_unit_key,
     extract_from_dialogue,
     extract_from_source,
@@ -51,6 +70,7 @@ from reword_assistant.models import (
     DriveResourceKind,
     EncounterContext,
     ExportItem,
+    ExportItemStatus,
     ExportRecord,
     HistoryAction,
     HistoryEntry,
@@ -76,10 +96,8 @@ from reword_assistant.packaging import (
     PackageBuildReport,
     PackageValidationError,
     PackageVerification,
-    UpgradeCheckResult,
     build_plugin_zip,
     verify_package_zip,
-    verify_upgrade_preserves_workspace,
 )
 from reword_assistant.review_analytics import (
     DEFAULT_REVIEW_PAGE_SIZE,
@@ -137,6 +155,7 @@ from reword_assistant.storage import (
     DriveUnavailableError,
     InMemoryDriveBackend,
     LostWriteResponseError,
+    OptimisticLockError,
     ResourceIntegrityError,
     WorkspaceError,
     WorkspaceSetupResult,
@@ -144,9 +163,14 @@ from reword_assistant.storage import (
     WorkspaceStatus,
     build_sheet_rows,
 )
+from reword_assistant.upgrade_check import (
+    UpgradeCheckResult,
+    verify_upgrade_preserves_workspace,
+)
 
 __all__ = [
     "CSV_FIELD_COUNT",
+    "CURRENT_QUEUE_EXPORT_ID",
     "DEFAULT_REVIEW_PAGE_SIZE",
     "FIXED_ZIP_TIMESTAMP",
     "IRREGULAR_VERB_FORMS",
@@ -194,14 +218,22 @@ __all__ = [
     "EditCardResponse",
     "EncounterContext",
     "ExportItem",
+    "ExportItemStatus",
     "ExportRecord",
+    "GoogleDriveSheetsBackend",
     "HistoryAction",
     "HistoryEntry",
+    "HttpRequest",
+    "HttpResponse",
+    "HttpTransport",
     "IgnoredSense",
     "InMemoryDriveBackend",
+    "JsonSyntaxError",
+    "JsonValue",
     "LostWriteResponseError",
     "MatchDisposition",
     "MatchResult",
+    "OptimisticLockError",
     "OxfordCoverage",
     "PackageBuildReport",
     "PackageValidationError",
@@ -237,7 +269,9 @@ __all__ = [
     "SourceKind",
     "SpeechObservation",
     "StudyEvent",
+    "SuppliedCardDraft",
     "UpgradeCheckResult",
+    "UrllibHttpTransport",
     "WorkspaceError",
     "WorkspaceSettings",
     "WorkspaceSetupResult",
@@ -250,6 +284,7 @@ __all__ = [
     "build_sheet_rows",
     "canonicalize_unit_key",
     "check_snapshot_staleness",
+    "cli_main",
     "compare_snapshots",
     "compute_activity_report",
     "compute_card_version_ref",
@@ -257,6 +292,10 @@ __all__ = [
     "compute_oxford_coverage",
     "create_synthetic_reword_sqlite",
     "decide_review_finding",
+    "expect_array",
+    "expect_int",
+    "expect_object",
+    "expect_str",
     "extract_from_dialogue",
     "extract_from_source",
     "find_matches",
@@ -265,9 +304,11 @@ __all__ = [
     "normalize_spelling_us",
     "paginate_review_findings",
     "parse_cards",
+    "parse_json",
     "prepare_study_card",
     "reconcile_queue_with_snapshot",
     "reconcile_review_decisions_with_snapshot",
+    "run_cli",
     "run_deep_review",
     "sanitize_context_text",
     "sanitize_encounter_context",

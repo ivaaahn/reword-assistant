@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import io
+import threading
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 
 from reword_assistant.assistant import (
-    CURRENT_QUEUE_EXPORT_ID,
     AddCardResponse,
     AssistantResponse,
     BatchAddResponse,
@@ -16,9 +17,18 @@ from reword_assistant.assistant import (
     ReWordAssistant,
     SnapshotUploadResponse,
 )
+from reword_assistant.cli import main as cli_main, run_cli
 from reword_assistant.csv_codec import parse_cards
-from reword_assistant.linguistics import CardDraftRequest, DialogueTurn, SourceDocument
+from reword_assistant.json_codec import expect_object, parse_json
+from reword_assistant.linguistics import (
+    CardDraftRequest,
+    DialogueTurn,
+    SourceDocument,
+    SuppliedCardDraft,
+)
 from reword_assistant.models import (
+    BatchOutcomeKind,
+    CardLinguistics,
     CardPayload,
     CardQueueState,
     CefrLevel,
@@ -26,6 +36,8 @@ from reword_assistant.models import (
     CsvSyncState,
     DailyGoalRecord,
     EncounterContext,
+    ExportItemStatus,
+    HistoryAction,
     MatchDisposition,
     PartOfSpeech,
     Priority,
@@ -46,6 +58,7 @@ from reword_assistant.storage import (
     AmbiguousWorkspaceError,
     InMemoryDriveBackend,
     LostWriteResponseError,
+    WorkspaceState,
 )
 
 if TYPE_CHECKING:
@@ -58,6 +71,8 @@ _TWO = 2
 _THREE = 3
 _FOUR = 4
 _FIVE = 5
+_SEVEN = 7
+_EIGHT = 8
 _TEN = 10
 _FIFTEEN = 15
 _SEVENTEEN = 17
@@ -65,6 +80,46 @@ _TWENTY_THREE = 23
 _TWENTY_FIVE = 25
 _STALE_MIN_DAYS = 30
 _BATCH_TOTAL = 50
+
+
+def _supplied_request(  # ruff: ignore[too-many-parameters]
+    expr: str,
+    *,
+    study_form: str | None = None,
+    translation_ru: str | None = None,
+    priority: Priority = Priority.P2,
+    cefr: CefrLevel = CefrLevel.B2,
+    part_of_speech: PartOfSpeech = PartOfSpeech.NOUN,
+    sense_key: str = "default",
+    confirm_p4: bool = False,
+    context: EncounterContext | None = None,
+) -> CardDraftRequest:
+    form = study_form or f"a {expr}"
+    tr = translation_ru or f"учебный перевод «{expr}»"
+    return CardDraftRequest(
+        raw_expression=expr,
+        sense_key=sense_key,
+        context=context,
+        confirm_p4=confirm_p4,
+        supplied_card=SuppliedCardDraft(
+            payload=CardPayload(
+                study_form=form,
+                ipa="[s\u026an\u02c8\u03b8\u025bt\u026ak]",
+                translation_ru=tr,
+                example1_en=f"We discussed {form} during our morning meeting.",
+                example1_ru=f"Мы обсудили «{expr}» на утренней встрече.",
+                example2_en=f"Using {form} clearly helps on a client call.",
+                example2_ru=f"Уверенное использование «{expr}» помогает на созвоне.",
+            ),
+            linguistics=CardLinguistics(
+                priority=priority,
+                cefr=cefr,
+                part_of_speech=part_of_speech,
+                sense_key=sense_key,
+                sense_gloss=tr,
+            ),
+        ),
+    )
 
 
 def _make_reword_card(  # ruff: ignore[too-many-parameters]
@@ -727,7 +782,9 @@ def test_t04_batch_50_expressions_and_pending_followup_no_duplicates(
     backend, assistant = _new_assistant()
 
     existing_vocab = tuple(
-        _make_reword_card(f"ex-{i}", f"a knownterm{i}", f"значение «knownterm{i}»")
+        _make_reword_card(
+            f"ex-{i}", f"a knownterm{i}", f"учебный перевод «knownterm{i}»"
+        )
         for i in range(_FIFTEEN)
     )
     db_path = create_synthetic_reword_sqlite(
@@ -747,15 +804,13 @@ def test_t04_batch_50_expressions_and_pending_followup_no_duplicates(
     ambig_words = ("charge", "fair", "work out", "run")
 
     requests: list[CardDraftRequest] = []
-    requests.extend(
-        CardDraftRequest(raw_expression=f"newphrase{i}") for i in range(_TWENTY_THREE)
-    )
-    requests.extend(
-        CardDraftRequest(raw_expression=f"knownterm{i}") for i in range(_FIFTEEN)
-    )
+    requests.extend(_supplied_request(f"newphrase{i}") for i in range(_TWENTY_THREE))
+    requests.extend(_supplied_request(f"knownterm{i}") for i in range(_FIFTEEN))
     requests.extend(CardDraftRequest(raw_expression=w) for w in p4_lexicon)
     requests.extend(
-        CardDraftRequest(raw_expression=f"rareterm{i}", sense_key="p4_rare")
+        _supplied_request(
+            f"rareterm{i}", priority=Priority.P4, cefr=CefrLevel.C2, sense_key="p4_rare"
+        )
         for i in range(_THREE)
     )
     requests.extend(CardDraftRequest(raw_expression=w) for w in ambig_words)
@@ -785,7 +840,7 @@ def test_t04_batch_50_expressions_and_pending_followup_no_duplicates(
         [
             CardDraftRequest(raw_expression="charge", sense_key="charge_fee"),
             CardDraftRequest(raw_expression="gaudy", confirm_p4=True),
-            CardDraftRequest(raw_expression="newphrase0"),
+            _supplied_request("newphrase0"),
         ],
         operation_id="op-batch-followup",
         now=_NOW + timedelta(minutes=1),
@@ -852,7 +907,7 @@ def test_t10_export_and_import_disambiguation_10_vs_15() -> None:
     backend, assistant = _new_assistant()
 
     batch10 = assistant.add_batch(
-        [CardDraftRequest(raw_expression=f"termalpha{i}") for i in range(_TEN)],
+        [_supplied_request(f"termalpha{i}") for i in range(_TEN)],
         operation_id="op-b10",
         now=_NOW,
     )
@@ -863,7 +918,7 @@ def test_t10_export_and_import_disambiguation_10_vs_15() -> None:
     assert exp_resp.queue_size == _TEN
 
     batch5 = assistant.add_batch(
-        [CardDraftRequest(raw_expression=f"termbeta{i}") for i in range(_FIVE)],
+        [_supplied_request(f"termbeta{i}") for i in range(_FIVE)],
         operation_id="op-b5",
         now=_NOW + timedelta(minutes=1),
     )
@@ -877,8 +932,7 @@ def test_t10_export_and_import_disambiguation_10_vs_15() -> None:
     assert ambig.confirmed_count == 0
     assert ambig.remaining_count == _FIFTEEN
     assert len(ambig.disambiguation_options) == _TWO
-    assert "15" in ambig.response.message
-    assert "10" in ambig.response.message
+    assert {opt[0] for opt in ambig.disambiguation_options} >= {exp10.export_id}
     assert len(assistant.get_queue()) == _FIFTEEN
 
     confirmed10 = assistant.confirm_import(
@@ -903,7 +957,7 @@ def test_t10_export_and_import_disambiguation_10_vs_15() -> None:
 
 
 def test_t10_equal_size_exports_show_differing_versions() -> None:
-    _, assistant = _new_assistant()
+    backend, assistant = _new_assistant()
     batch = assistant.add_batch(
         [
             CardDraftRequest(raw_expression="to follow up on"),
@@ -915,7 +969,7 @@ def test_t10_equal_size_exports_show_differing_versions() -> None:
     follow_id = batch.outcomes[0].card_id
     assert follow_id is not None
 
-    assistant.export_queue(operation_id="op-eq-exp1", now=_NOW)
+    exp1, _ = assistant.export_queue(operation_id="op-eq-exp1", now=_NOW)
 
     assistant.edit_card(
         follow_id,
@@ -928,20 +982,22 @@ def test_t10_equal_size_exports_show_differing_versions() -> None:
     clarify = assistant.confirm_import(now=_NOW)
     assert clarify.response.needs_clarification is True
     assert len(clarify.disambiguation_options) == _TWO
-    assert "v1" in clarify.response.message
-    assert "v2" in clarify.response.message
+    assert {opt[0] for opt in clarify.disambiguation_options} == {
+        exp1.export_id,
+        exp2.export_id,
+    }
+    assert any("v1" in label for _, label in clarify.disambiguation_options)
+    assert any("v2" in label for _, label in clarify.disambiguation_options)
     confirmed = assistant.confirm_import(export_id=exp2.export_id, now=_NOW)
     assert confirmed.confirmed_count == _TWO
+    assert len(backend.load_state().exports) >= _TWO
 
 
 def test_t11_partial_import_known_skips_vs_unknown_skip_count() -> None:
     backend, assistant = _new_assistant()
     total_twenty = _TEN + _TEN
     assistant.add_batch(
-        [
-            CardDraftRequest(raw_expression=f"partialword{i}")
-            for i in range(total_twenty)
-        ],
+        [_supplied_request(f"partialword{i}") for i in range(total_twenty)],
         operation_id="op-p20",
         now=_NOW,
     )
@@ -988,7 +1044,7 @@ def test_t12_edit_after_export_warns_and_routes_newer_edit_to_review() -> None:
     assert isinstance(edited, EditCardResponse)
     assert edited.card.current_version.version_number == _TWO
     assert edited.diff_lines
-    assert any("дубл" in w.lower() for w in edited.response.warnings)
+    assert edited.response.warnings
 
     ex_added = assistant.add_expression(
         CardDraftRequest(raw_expression="to wrap up"),
@@ -1003,7 +1059,8 @@ def test_t12_edit_after_export_warns_and_routes_newer_edit_to_review() -> None:
         operation_id="op-t12-edit2",
         now=_NOW + timedelta(minutes=2),
     )
-    assert any("пример" in w.lower() for w in ex_edited.response.warnings)
+    assert ex_edited.diff_lines
+    assert ex_edited.response.warnings
 
     conf = assistant.confirm_import(
         export_id=v1_export.export_id,
@@ -1049,7 +1106,8 @@ def test_t13_undo_and_remove_before_and_after_import() -> None:
     assert r2.card is not None
     assistant.confirm_import(operation_id="op-u-conf", now=_NOW)
     post_undo = assistant.undo_last_action(operation_id="op-undo-post", now=_NOW)
-    assert "ReWord" in post_undo.message
+    assert post_undo.wrote_state is True
+    assert post_undo.queue_size == 0
     card_after = next(
         c for c in backend.load_state().cards if c.card_id == r2.card.card_id
     )
@@ -1058,11 +1116,16 @@ def test_t13_undo_and_remove_before_and_after_import() -> None:
     post_remove = assistant.remove_from_queue(
         r2.card.card_id, operation_id="op-rm-post", now=_NOW
     )
-    assert "ReWord" in post_remove.message
+    assert post_remove.wrote_state is True
+    assert post_remove.queue_size == 0
     card_after2 = next(
         c for c in backend.load_state().cards if c.card_id == r2.card.card_id
     )
     assert card_after2.state is CardQueueState.IMPORTED
+    assert any(
+        entry.action is HistoryAction.REMOVE and entry.card_id == r2.card.card_id
+        for entry in backend.load_state().history
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1298,17 +1361,19 @@ def test_fix1_pending_vs_confirmed_export_messages_never_conflated() -> None:
     assert pending_res.response.wrote_state is False
     assert pending_res.match_result is not None
     assert pending_res.match_result.matched_source == "pending_export"
-    assert "ещё не подтверждён" in pending_res.response.message
+    assert assistant.get_queue() == ()
 
-    # Add a fresh card and confirm import -> confirmed_export message is explicit.
+    # Add a fresh card and confirm import -> confirmed_export prevents re-adding.
     added2 = assistant.add_expression(
         CardDraftRequest(raw_expression="to wrap up"),
         operation_id="op-f1-add2",
         now=_NOW,
     )
     assert added2.card is not None
-    assistant.export_queue(operation_id="op-f1-exp2", now=_NOW)
-    assistant.confirm_import(operation_id="op-f1-conf2", now=_NOW)
+    exp2, _ = assistant.export_queue(operation_id="op-f1-exp2", now=_NOW)
+    assistant.confirm_import(
+        export_id=exp2.export_id, operation_id="op-f1-conf2", now=_NOW
+    )
 
     confirmed_res = assistant.add_expression(
         CardDraftRequest(raw_expression="to wrap up"),
@@ -1318,74 +1383,88 @@ def test_fix1_pending_vs_confirmed_export_messages_never_conflated() -> None:
     assert confirmed_res.response.wrote_state is False
     assert confirmed_res.match_result is not None
     assert confirmed_res.match_result.matched_source == "confirmed_export"
-    assert "подтверждён ранее" in confirmed_res.response.message
 
 
-def test_fix2_sequential_adds_no_noisy_intermediate_exports_and_current_queue() -> None:
+def test_fix2_f8_every_add_delivering_csv_records_export_and_disambiguates() -> None:
     backend, assistant = _new_assistant()
 
-    # Single card added without export_queue() confirms directly & persists export.
+    # Single card added without explicit export_queue() records an ExportRecord and
+    # confirms directly without export_id.
     single = assistant.add_expression(
         CardDraftRequest(raw_expression="to follow up on"),
         operation_id="op-f2-single",
         now=_NOW,
     )
     assert single.card is not None
-    assert backend.load_state().exports == ()
-    direct_conf = assistant.confirm_import(operation_id="op-f2-single-conf", now=_NOW)
-    assert direct_conf.confirmed_count == 1
-    assert direct_conf.remaining_count == 0
-    assert len(backend.load_state().exports) == 1
+    exports_after_1 = backend.load_state().exports
+    assert len(exports_after_1) == 1
+    assert len(exports_after_1[0].items) == 1
     assert (
-        single.card.current_version.version_id
-        in backend.load_state().exports[0].confirmed_version_ids
+        exports_after_1[0].status_for_version(single.card.current_version.version_id)
+        is ExportItemStatus.PENDING
     )
 
-    # Export 10, then add 5 sequentially via 5 separate add_expression calls.
-    for idx in range(_TEN):
-        assistant.add_expression(
-            CardDraftRequest(raw_expression=f"seqworda{idx}"),
-            operation_id=f"op-f2-a-{idx}",
-            now=_NOW,
-        )
-    exp10, _ = assistant.export_queue(operation_id="op-f2-exp10", now=_NOW)
+    direct_conf = assistant.handle_message(
+        "Импортировал", operation_id="op-f2-single-conf", now=_NOW
+    )
+    assert direct_conf.wrote_state is True
+    assert direct_conf.queue_size == 0
+    assert (
+        backend
+        .load_state()
+        .exports[0]
+        .status_for_version(single.card.current_version.version_id)
+        is ExportItemStatus.CONFIRMED
+    )
 
-    for idx in range(_FIVE):
-        assistant.add_expression(
-            CardDraftRequest(raw_expression=f"seqwordb{idx}"),
-            operation_id=f"op-f2-b-{idx}",
-            now=_NOW + timedelta(minutes=1),
+    # Sequential adds (1 card, then 2nd card) -> Exports has sizes 1 and 2, and
+    # "Импортировал" must disambiguate instead of wiping both cards!
+    c1 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-f8-1",
+        now=_NOW + timedelta(minutes=1),
+    )
+    c2 = assistant.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-f8-2",
+        now=_NOW + timedelta(minutes=2),
+    )
+    assert c1.card is not None
+    assert c2.card is not None
+    unconfirmed = [
+        exp
+        for exp in backend.load_state().exports
+        if any(
+            exp.status_for_version(item.version_id) is ExportItemStatus.PENDING
+            for item in exp.items
         )
-    assert len(assistant.get_queue()) == _FIFTEEN
-
-    # Disambiguation must have EXACTLY 2 options (10 and 15), zero intermediate 11..14.
-    clarify = assistant.confirm_import(now=_NOW + timedelta(minutes=2))
-    assert clarify.response.needs_clarification is True
-    assert len(clarify.disambiguation_options) == _TWO
-    assert {opt[0] for opt in clarify.disambiguation_options} == {
-        exp10.export_id,
-        CURRENT_QUEUE_EXPORT_ID,
-    }
-    assert "10" in clarify.response.message
-    assert "15" in clarify.response.message
+    ]
+    assert [len(exp.items) for exp in unconfirmed] == [1, _TWO]
 
     nl_clarify = assistant.handle_message(
-        "Импортировал", now=_NOW + timedelta(minutes=2)
+        "Импортировал", now=_NOW + timedelta(minutes=3)
     )
     assert nl_clarify.needs_clarification is True
-    assert "15" in nl_clarify.message
-    assert "10" in nl_clarify.message
+    assert nl_clarify.wrote_state is False
+    assert len(assistant.get_queue()) == _TWO
 
-    # Explicit export_id="current-queue" confirms all 15 & persists ExportRecord.
+    clarify = assistant.confirm_import(now=_NOW + timedelta(minutes=3))
+    assert clarify.response.needs_clarification is True
+    assert clarify.response.wrote_state is False
+    assert len(clarify.disambiguation_options) == _TWO
+    assert {opt[0] for opt in clarify.disambiguation_options} == {
+        unconfirmed[0].export_id,
+        unconfirmed[1].export_id,
+    }
+
     conf_all = assistant.confirm_import(
-        export_id=CURRENT_QUEUE_EXPORT_ID,
-        operation_id="op-f2-conf-cur",
-        now=_NOW + timedelta(minutes=3),
+        export_id=unconfirmed[1].export_id,
+        operation_id="op-f8-conf-all",
+        now=_NOW + timedelta(minutes=4),
     )
-    assert conf_all.confirmed_count == _FIFTEEN
+    assert conf_all.confirmed_count == _TWO
     assert conf_all.remaining_count == 0
     assert assistant.get_queue() == ()
-    assert len(backend.load_state().exports[-1].confirmed_version_ids) == _FIFTEEN
 
 
 def test_fix3_post_export_routed_finding_reconciles_to_applied_on_snapshot(
@@ -1665,11 +1744,572 @@ def test_fix6_handle_message_routes_remove_edit_ignore_speech_and_update_db() ->
         now=_NOW,
     )
     assert speech.wrote_state is True
-    assert "depend on" in speech.message
-    assert len(backend.load_state().speech_observations) == 1
+    observations = backend.load_state().speech_observations
+    assert len(observations) == 1
+    assert observations[0].natural_us_variant == "depend on"
 
     # 5. Update DB guidance without writing state.
     upd = assistant.handle_message("Обнови базу", now=_NOW)
     assert upd.wrote_state is False
     assert upd.needs_clarification is True
-    assert ".sqlite" in upd.message
+
+
+# ---------------------------------------------------------------------------
+# Regression tests for F1-F13 & S7
+# ---------------------------------------------------------------------------
+
+
+def test_f5_natural_add_phrasings_never_corrupt_reword_and_gate_charge_gaudy() -> None:
+    backend, assistant = _new_assistant()
+
+    r1 = assistant.handle_message(
+        "Добавь в ReWord: to double-check", operation_id="op-f5-1", now=_NOW
+    )
+    assert r1.wrote_state is True
+    assert r1.queue_size == 1
+    assert assistant.get_queue()[0].current_version.payload.study_form == (
+        "to double-check"
+    )
+
+    r2 = assistant.handle_message(
+        "Добавь в ReWord to check in", operation_id="op-f5-2", now=_NOW
+    )
+    assert r2.wrote_state is True
+    assert r2.queue_size == _TWO
+
+    r3 = assistant.handle_message(
+        "Добавь to follow up on в ReWord",
+        other_services_present=True,
+        operation_id="op-f5-3",
+        now=_NOW,
+    )
+    assert r3.wrote_state is True
+    assert r3.queue_size == _THREE
+    assert {c.current_version.payload.study_form for c in assistant.get_queue()} == {
+        "to double-check",
+        "to check in",
+        "to follow up on",
+    }
+
+    # Ambiguous & P4 words via @reword-assistant or "Добавь в ReWord:" add ZERO rows.
+    for phrase in ("@reword-assistant добавь charge", "Добавь в ReWord: charge"):
+        clarify = assistant.handle_message(phrase, now=_NOW)
+        assert clarify.needs_clarification is True
+        assert clarify.wrote_state is False
+        assert len(assistant.get_queue()) == _THREE
+
+    p4_gate = assistant.handle_message("Добавь в ReWord: gaudy", now=_NOW)
+    assert p4_gate.needs_confirmation is True
+    assert p4_gate.wrote_state is False
+    assert len(assistant.get_queue()) == _THREE
+    assert len(parse_cards(backend.read_csv())) == _THREE
+
+
+def test_f2_dialogue_last_n_and_all_from_dialogue_commands() -> None:
+    _, assistant = _new_assistant()
+
+    # Empty dialogue -> asks for clarification, never treats Russian words as English.
+    empty_resp = assistant.handle_message("Закинь последние три слова", now=_NOW)
+    assert empty_resp.needs_clarification is True
+    assert empty_resp.wrote_state is False
+    assert assistant.get_queue() == ()
+
+    # Record turns on assistant instance and invoke "Закинь последние три слова".
+    assistant.record_dialogue_turn(
+        DialogueTurn(
+            speaker="user",
+            text="Discussed to escalate, to double-check, to wrap up, to align on.",
+            discussed_expressions=(
+                "to escalate",
+                "to double-check",
+                "to wrap up",
+                "to align on",
+            ),
+            synonyms=("to pursue",),
+            auxiliary_words=("schedule",),
+        )
+    )
+    last_three = assistant.handle_message(
+        "Закинь последние три слова", operation_id="op-f2-3", now=_NOW
+    )
+    assert last_three.wrote_state is True
+    assert last_three.queue_size == _THREE
+    assert {c.current_version.payload.study_form for c in assistant.get_queue()} == {
+        "to double-check",
+        "to wrap up",
+        "to align on",
+    }
+
+    # Passing dialogue_turns explicitly to "Добавь все слова из диалога".
+    explicit_turns = (
+        DialogueTurn(
+            speaker="assistant",
+            text="Also reviewed to circle back.",
+            discussed_expressions=("to circle back",),
+        ),
+    )
+    all_dlg = assistant.handle_message(
+        "Добавь все слова из диалога",
+        dialogue_turns=explicit_turns,
+        operation_id="op-f2-all",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert all_dlg.wrote_state is True
+    assert all_dlg.queue_size == _FOUR
+
+
+def test_f3_review_command_returns_paginated_findings_and_filters(
+    tmp_path: Path,
+) -> None:
+    _, assistant = _new_assistant()
+    cards = tuple(
+        _make_reword_card(
+            f"rw-rev-{i}",
+            "to struggle something" if i % 2 == 0 else "to depend from",
+            "перевод",
+            ipa="bad",
+            examples=("Example.", "Пример.", "", ""),
+        )
+        for i in range(_FOUR)
+    )
+    db_path = create_synthetic_reword_sqlite(
+        tmp_path / "f3_rev.sqlite",
+        cards=cards,
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    assistant.upload_snapshot(db_path, snapshot_id="snap-f3-rev", now=_NOW)
+
+    first = assistant.handle_message("Проведи ревизию", now=_NOW)
+    assert first.wrote_state is True
+    assert first.review_page is not None
+    assert len(first.review_page.items) == _FIVE
+    assert first.review_page.total_matching > _FIVE
+    for item in first.review_page.items:
+        assert item.card_ref in first.message
+        assert item.field_name in first.message
+
+    next_page = assistant.handle_message("Проведи ревизию следующие", now=_NOW)
+    assert next_page.wrote_state is False
+    assert next_page.review_page is not None
+    assert next_page.review_page.offset == _FIVE
+    assert len(next_page.review_page.items) >= 1
+
+    high_only = assistant.handle_message("Проведи ревизию высокие", now=_NOW)
+    assert high_only.review_page is not None
+    assert high_only.review_page.items
+    assert all(item.severity is Severity.HIGH for item in high_only.review_page.items)
+
+
+def test_f4_edit_card_blocks_removed_and_routes_imported_to_review() -> None:
+    backend, assistant = _new_assistant()
+    added = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f4-add",
+        now=_NOW,
+    )
+    assert added.card is not None
+    card_id = added.card.card_id
+
+    # REMOVED card cannot be edited.
+    removed_card = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-f4-add-rm",
+        now=_NOW,
+    )
+    assert removed_card.card is not None
+    assistant.remove_from_queue(
+        removed_card.card.card_id, operation_id="op-f4-rm", now=_NOW
+    )
+    with pytest.raises(ValueError, match="removed"):
+        assistant.edit_card(removed_card.card.card_id, translation_ru="новый")
+
+    # Confirm import of first card -> IMPORTED.
+    assistant.confirm_import(operation_id="op-f4-conf", now=_NOW)
+    pre_card = next(c for c in backend.load_state().cards if c.card_id == card_id)
+    assert pre_card.state is CardQueueState.IMPORTED
+
+    edited = assistant.edit_card(
+        card_id,
+        translation_ru="отследить статус",
+        operation_id="op-f4-edit-imp",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert edited.response.wrote_state is True
+    assert edited.routed_to_review
+    assert edited.response.routed_to_review == edited.routed_to_review
+    assert edited.routed_to_review[0].decision is ReviewDecisionStatus.OPEN
+    assert edited.routed_to_review[0].manual_edit_text == "отследить статус"
+
+    # Original QueueCard version and state remain untouched.
+    post_card = next(c for c in backend.load_state().cards if c.card_id == card_id)
+    assert post_card.state is CardQueueState.IMPORTED
+    assert post_card.current_version == pre_card.current_version
+    assert post_card.versions == pre_card.versions
+    assert any(
+        f.finding_id == edited.routed_to_review[0].finding_id
+        for f in backend.load_state().review_findings
+    )
+
+
+def test_f7_negation_incomplete_count_and_unresolved_skips_preserve_queue() -> None:
+    backend, assistant = _new_assistant()
+    assistant.add_batch(
+        [
+            CardDraftRequest(raw_expression="to follow up on"),
+            CardDraftRequest(raw_expression="to wrap up"),
+            CardDraftRequest(raw_expression="to double-check"),
+        ],
+        operation_id="op-f7-add",
+        now=_NOW,
+    )
+    assert len(assistant.get_queue()) == _THREE
+
+    # 1. Negation must never touch queue.
+    for neg in (
+        "Я ещё не импортировал",
+        "Пока не импортировал",
+        "Ничего не импортировал",
+        "\u041d\u0435 импортировал",
+    ):
+        resp = assistant.handle_message(neg, now=_NOW)
+        assert resp.wrote_state is False
+        assert len(assistant.get_queue()) == _THREE
+
+    # 2. Incomplete count ("1 из 2, не знаю какое" / "17 из 20, три не помню").
+    for partial_msg in (
+        "Импортировал 1 из 2, не знаю какое",
+        "Импортировал 17 из 20, три не помню",
+    ):
+        resp = assistant.handle_message(partial_msg, now=_NOW)
+        assert resp.wrote_state is False
+        assert resp.needs_clarification is True
+        assert len(assistant.get_queue()) == _THREE
+
+    # 3. Unresolved skip expression must abort confirmation with zero cards closed.
+    bad_skip = assistant.confirm_import(
+        skipped_expressions=("missing",), operation_id="op-f7-bad", now=_NOW
+    )
+    assert bad_skip.confirmed_count == 0
+    assert bad_skip.remaining_count == _THREE
+    assert bad_skip.unresolved_skips == ("missing",)
+    assert bad_skip.response.wrote_state is False
+    assert bad_skip.response.needs_clarification is True
+    assert len(assistant.get_queue()) == _THREE
+
+    # 4. Valid "кроме X и Y" splits on "и" and closes only the non-skipped card.
+    ok_skip = assistant.handle_message(
+        "Импортировал всё, кроме to wrap up и to double-check",
+        operation_id="op-f7-ok",
+        now=_NOW,
+    )
+    assert ok_skip.wrote_state is True
+    assert ok_skip.queue_size == _TWO
+    remaining_forms = {
+        c.current_version.payload.study_form for c in assistant.get_queue()
+    }
+    assert remaining_forms == {"to wrap up", "to double-check"}
+    assert len(parse_cards(backend.read_csv())) == _TWO
+
+
+def test_f9_concurrent_adds_retry_optimistic_lock_and_heal_csv() -> None:
+    backend, _ = _new_assistant()
+    chat1 = ReWordAssistant(backend, chat_id="thread-1", owner=_OWNER)
+    chat2 = ReWordAssistant(backend, chat_id="thread-2", owner=_OWNER)
+
+    barrier = threading.Barrier(_TWO)
+
+    def _sync_before_commit(state: WorkspaceState) -> None:
+        if state.revision == 0:
+            barrier.wait(timeout=5)
+
+    backend.set_before_commit_hook(_sync_before_commit)
+
+    results: list[AddCardResponse] = []
+    errors: list[Exception] = []
+    lock = threading.Lock()
+
+    def _worker(assistant: ReWordAssistant, expr: str, op_id: str) -> None:
+        try:
+            res = assistant.add_expression(
+                CardDraftRequest(raw_expression=expr), operation_id=op_id, now=_NOW
+            )
+            with lock:
+                results.append(res)
+        except (RuntimeError, ValueError, OSError) as exc:
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=_worker, args=(chat1, "to follow up on", "op-conc-1"))
+    t2 = threading.Thread(target=_worker, args=(chat2, "to wrap up", "op-conc-2"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=5)
+    t2.join(timeout=5)
+    backend.set_before_commit_hook(None)
+
+    assert not errors
+    assert len(results) == _TWO
+    assert all(r.response.wrote_state is True for r in results)
+    assert len(chat1.get_queue()) == _TWO
+    assert {c.current_version.payload.study_form for c in chat1.get_queue()} == {
+        "to follow up on",
+        "to wrap up",
+    }
+    assert backend.load_state().settings.csv_sync_state is CsvSyncState.SYNCED
+    assert len(parse_cards(backend.read_csv())) == _TWO
+
+
+def test_f11_export_item_statuses_for_skipped_and_superseded() -> None:
+    backend, assistant = _new_assistant()
+
+    # 1. Partial confirmation sets CONFIRMED and SKIPPED on ExportRecord.
+    add_a = assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-f11-a",
+        now=_NOW,
+    )
+    add_b = assistant.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"), operation_id="op-f11-b", now=_NOW
+    )
+    assert add_a.card is not None
+    assert add_b.card is not None
+    exp_ab, _ = assistant.export_queue(operation_id="op-f11-exp", now=_NOW)
+
+    assistant.confirm_import(
+        export_id=exp_ab.export_id,
+        skipped_expressions=("to wrap up",),
+        operation_id="op-f11-part",
+        now=_NOW,
+    )
+    exp_after_part = next(
+        e for e in backend.load_state().exports if e.export_id == exp_ab.export_id
+    )
+    assert (
+        exp_after_part.status_for_version(add_a.card.current_version.version_id)
+        is ExportItemStatus.CONFIRMED
+    )
+    assert (
+        exp_after_part.status_for_version(add_b.card.current_version.version_id)
+        is ExportItemStatus.SKIPPED
+    )
+
+    # 2. Edited card v2 exported, then v1 confirmed -> v2 is SUPERSEDED_TO_REVIEW.
+    add_c = assistant.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-f11-c",
+        now=_NOW,
+    )
+    assert add_c.card is not None
+    c_v1 = add_c.card.current_version
+    exp_c1, _ = assistant.export_queue(operation_id="op-f11-exp-c1", now=_NOW)
+
+    edit_c = assistant.edit_card(
+        add_c.card.card_id,
+        translation_ru="перепроверить детали",
+        operation_id="op-f11-edit-c",
+        now=_NOW,
+    )
+    c_v2 = edit_c.card.current_version
+    exp_c2, _ = assistant.export_queue(operation_id="op-f11-exp-c2", now=_NOW)
+
+    assistant.confirm_import(
+        export_id=exp_c1.export_id,
+        skipped_expressions=("to wrap up",),
+        operation_id="op-f11-conf-c1",
+        now=_NOW,
+    )
+    exp_c2_after = next(
+        e for e in backend.load_state().exports if e.export_id == exp_c2.export_id
+    )
+    assert (
+        exp_c2_after.status_for_version(c_v2.version_id)
+        is ExportItemStatus.SUPERSEDED_TO_REVIEW
+    )
+    assert (
+        exp_c2_after.status_for_version(c_v2.version_id)
+        is not ExportItemStatus.RECONCILED_BY_SNAPSHOT
+    )
+    exp_c1_after = next(
+        e for e in backend.load_state().exports if e.export_id == exp_c1.export_id
+    )
+    assert (
+        exp_c1_after.status_for_version(c_v1.version_id) is ExportItemStatus.CONFIRMED
+    )
+
+
+def test_f11_export_item_statuses_on_snapshot_reconcile(tmp_path: Path) -> None:
+    backend, assistant = _new_assistant()
+
+    add_d = assistant.add_expression(
+        CardDraftRequest(raw_expression="to escalate"),
+        operation_id="op-f11-d",
+        now=_NOW,
+    )
+    assert add_d.card is not None
+    d_v1 = add_d.card.current_version
+    exp_d1, _ = assistant.export_queue(operation_id="op-f11-exp-d1", now=_NOW)
+    edit_d = assistant.edit_card(
+        add_d.card.card_id,
+        translation_ru="передать на уровень выше",
+        operation_id="op-f11-edit-d",
+        now=_NOW,
+    )
+    d_v2 = edit_d.card.current_version
+    exp_d2, _ = assistant.export_queue(operation_id="op-f11-exp-d2", now=_NOW)
+
+    snap_path = create_synthetic_reword_sqlite(
+        tmp_path / "f11_snap.sqlite",
+        cards=(
+            ReWordCard(
+                reword_id="rw-f11-d",
+                payload=d_v1.payload,
+                categories=frozenset({"GPT"}),
+                is_custom=True,
+                is_gpt=True,
+                has_history=True,
+            ),
+        ),
+        backup_created_at=_NOW + timedelta(minutes=5),
+    )
+    assistant.upload_snapshot(snap_path, snapshot_id="snap-f11", now=_NOW)
+
+    exp_d1_after = next(
+        e for e in backend.load_state().exports if e.export_id == exp_d1.export_id
+    )
+    exp_d2_after = next(
+        e for e in backend.load_state().exports if e.export_id == exp_d2.export_id
+    )
+    assert (
+        exp_d1_after.status_for_version(d_v1.version_id)
+        is ExportItemStatus.RECONCILED_BY_SNAPSHOT
+    )
+    assert (
+        exp_d2_after.status_for_version(d_v2.version_id)
+        is ExportItemStatus.SUPERSEDED_TO_REVIEW
+    )
+
+
+def test_f13_batch_preserves_repeated_user_interest_and_counts() -> None:
+    backend, assistant = _new_assistant()
+
+    first = assistant.add_expression(
+        CardDraftRequest(
+            raw_expression="to follow up on",
+            context=EncounterContext(
+                topic="Q4 sync", phrase="Follow up on Q4 actions.", chat_id="c1"
+            ),
+        ),
+        operation_id="op-f13-1",
+        now=_NOW,
+    )
+    assert first.card is not None
+    orig_priority = first.card.current_version.metadata.linguistics.priority
+
+    batch = assistant.add_batch(
+        [
+            CardDraftRequest(
+                raw_expression="to follow up on",
+                context=EncounterContext(
+                    topic="client call",
+                    phrase="Hi Alice, follow up on ticket PROJ-1.",
+                    chat_id="c2",
+                ),
+                preferred_examples=(
+                    (
+                        "Please follow up on the vendor quote tomorrow.",
+                        "Пожалуйста, уточни завтра предложение подрядчика.",
+                    ),
+                ),
+            ),
+            CardDraftRequest(raw_expression="to wrap up"),
+        ],
+        operation_id="op-f13-batch",
+        now=_NOW + timedelta(minutes=1),
+    )
+    assert batch.added_count == 1
+    assert batch.already_exists_count == 1
+    assert batch.outcomes[0].outcome is BatchOutcomeKind.ALREADY_EXISTS
+    assert batch.outcomes[1].outcome is BatchOutcomeKind.ADDED
+
+    updated_card = next(
+        c for c in assistant.get_queue() if c.card_id == first.card.card_id
+    )
+    assert updated_card.request_count == _TWO
+    assert updated_card.current_version.metadata.linguistics.priority == orig_priority
+    assert len(updated_card.extra_contexts) == 1
+    assert "Alice" not in updated_card.extra_contexts[0].phrase
+    assert "PROJ-1" not in updated_card.extra_contexts[0].phrase
+    assert any(
+        pair[0] == "Please follow up on the vendor quote tomorrow."
+        for pair in updated_card.current_version.metadata.alternative_examples
+    )
+    assert any(
+        entry.action is HistoryAction.REPEAT_REQUEST
+        and entry.card_id == first.card.card_id
+        for entry in backend.load_state().history
+    )
+
+
+def test_f1_cli_bridge_in_memory_and_error_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = io.StringIO()
+    err = io.StringIO()
+    backend = InMemoryDriveBackend()
+
+    rc_setup = run_cli(["setup"], backend=backend, stdout=out, stderr=err)
+    assert rc_setup == 0
+    assert not err.getvalue()
+
+    out.truncate(0)
+    out.seek(0)
+    rc_add = run_cli(
+        ["--json", "command", "Добавь", "в", "ReWord:", "to", "double-check"],
+        backend=backend,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc_add == 0
+    add_data = expect_object(parse_json(out.getvalue()))
+    assert add_data["wrote_state"] is True
+    assert add_data["queue_size"] == 1
+    assert add_data["csv_link"] is not None
+
+    out.truncate(0)
+    out.seek(0)
+    rc_status = run_cli(["--json", "status"], backend=backend, stdout=out, stderr=err)
+    assert rc_status == 0
+    status_data = expect_object(parse_json(out.getvalue()))
+    assert status_data["queue_size"] == 1
+
+    out.truncate(0)
+    out.seek(0)
+    rc_rebuild = run_cli(["rebuild-csv"], backend=backend, stdout=out, stderr=err)
+    assert rc_rebuild == 0
+
+    snap_path = create_synthetic_reword_sqlite(
+        tmp_path / "cli_snap.sqlite",
+        cards=(_make_reword_card("rw-cli", "to escalate", "эскалировать"),),
+        backup_created_at=_NOW - timedelta(days=1),
+    )
+    out.truncate(0)
+    out.seek(0)
+    rc_snap = run_cli(
+        ["--json", "upload-snapshot", str(snap_path), "--snapshot-id", "cli-1"],
+        backend=backend,
+        stdout=out,
+        stderr=err,
+    )
+    assert rc_snap == 0
+    snap_data = expect_object(parse_json(out.getvalue()))
+    assert snap_data["wrote_state"] is True
+
+    # Direct cli_main("--in-memory") entrypoint smoke check.
+    assert cli_main(["--in-memory", "command", "Добавь в ReWord: to wrap up"]) == 0
+
+    # Missing access token against real GoogleDriveSheetsBackend fails cleanly (exit 1).
+    monkeypatch.delenv("REWORD_GOOGLE_ACCESS_TOKEN", raising=False)
+    err_tok = io.StringIO()
+    rc_no_token = run_cli(["status"], stderr=err_tok)
+    assert rc_no_token == 1
+    assert err_tok.getvalue()

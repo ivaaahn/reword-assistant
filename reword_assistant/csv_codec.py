@@ -5,6 +5,7 @@ import re
 from typing import TYPE_CHECKING, Self
 
 from reword_assistant.models import CardPayload
+from reword_assistant.text_matching import is_placeholder_translation
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -33,6 +34,11 @@ IPA_TENSE_LABEL_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_IPA_PHONETIC_SYMBOLS = frozenset(
+    "\u02c8\u02cc\u026a\u025b\u00e6\u0251\u0254\u028a\u028c\u0259"
+    "\u025c\u025a\u025d\u0283\u0292\u03b8\u00f0\u014b\u0279\u027e\u02d0"
+)
+_MIN_ORTHOGRAPHY_IPA_LEN = 5
 
 
 class CsvFormatError(ValueError):
@@ -76,6 +82,17 @@ class CsvFormatError(ValueError):
         return cls(message, errors=(message,))
 
 
+def _is_orthography_as_ipa(study_form: str, ipa: str) -> bool:
+    ipa_inner = " ".join(ipa.strip()[1:-1].split())
+    study_norm = " ".join(study_form.split())
+    if not study_norm or ipa_inner.lower() != study_norm.lower():
+        return False
+    has_ascii_alpha = any(ch.isascii() and ch.isalpha() for ch in study_norm)
+    is_non_short = " " in study_norm or len(study_norm) >= _MIN_ORTHOGRAPHY_IPA_LEN
+    has_phonetic_symbols = any(ch in _IPA_PHONETIC_SYMBOLS for ch in ipa_inner)
+    return has_ascii_alpha and is_non_short and not has_phonetic_symbols
+
+
 def validate_card_payload(payload: CardPayload) -> tuple[str, ...]:
     errors: list[str] = []
     values = payload.to_row()
@@ -92,6 +109,15 @@ def validate_card_payload(payload: CardPayload) -> tuple[str, ...]:
             )
         elif IPA_TENSE_LABEL_RE.search(payload.ipa) is not None:
             errors.append("ipa must not contain tense or grammar labels")
+        elif _is_orthography_as_ipa(payload.study_form, payload.ipa):
+            errors.append(
+                "ipa must contain phonetic transcription, not raw orthography"
+            )
+
+    if payload.translation_ru.strip() and is_placeholder_translation(
+        payload.translation_ru
+    ):
+        errors.append("translation_ru must not be a placeholder")
 
     return tuple(errors)
 

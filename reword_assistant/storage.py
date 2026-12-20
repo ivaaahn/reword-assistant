@@ -1,4 +1,5 @@
 import json
+import threading
 from dataclasses import KW_ONLY, dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
@@ -22,7 +23,7 @@ from reword_assistant.models import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
     from datetime import datetime
 
 _WORKSPACE_FOLDER_NAME = "ReWord"
@@ -64,6 +65,28 @@ class LostWriteResponseError(WorkspaceError):
         return cls(
             f"State revision {revision} was committed, but the response was lost; "
             "check History by operation_id before retrying"
+        )
+
+
+class OptimisticLockError(WorkspaceError):
+    """Raised when committing a stale workspace revision."""
+
+    def __init__(
+        self, message: str, *, expected_revision: int, actual_revision: int
+    ) -> None:
+        super().__init__(message)
+        self.expected_revision = expected_revision
+        self.actual_revision = actual_revision
+
+    @classmethod
+    def conflict(
+        cls, expected_revision: int, actual_revision: int
+    ) -> OptimisticLockError:
+        return cls(
+            f"Optimistic lock conflict: expected revision {expected_revision}, "
+            f"actual revision is {actual_revision}",
+            expected_revision=expected_revision,
+            actual_revision=actual_revision,
         )
 
 
@@ -274,7 +297,9 @@ class DriveBackend(Protocol):
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]: ...
 
-    def commit_state(self, state: WorkspaceState) -> WorkspaceState: ...
+    def commit_state(
+        self, state: WorkspaceState, *, expected_revision: int | None = None
+    ) -> WorkspaceState: ...
 
     def write_csv(self, csv_text: str, *, queue_revision: int) -> str: ...
 
@@ -362,7 +387,13 @@ def _card_row(card: QueueCard) -> dict[str, str]:
     payload = version.payload
     ling = version.metadata.linguistics
     ctx = version.metadata.context
-    alt_examples = [list(pair) for pair in version.metadata.alternative_examples]
+    sanitized_extra_contexts: list[dict[str, str]] = [
+        {"topic": c.topic, "phrase": c.phrase} for c in card.extra_contexts
+    ]
+    alt_examples: list[list[str] | dict[str, str]] = [
+        *(list(pair) for pair in version.metadata.alternative_examples),
+        *sanitized_extra_contexts,
+    ]
     notes_meta: dict[str, object] = {
         "unit_key": card.unit_key,
         "current_version_id": version.version_id,
@@ -374,10 +405,7 @@ def _card_row(card: QueueCard) -> dict[str, str]:
         "synonyms": list(ling.synonyms),
         "antonyms": list(ling.antonyms),
         "common_mistakes": list(ling.common_mistakes),
-        "extra_contexts": [
-            {"topic": c.topic, "phrase": c.phrase, "chat_id": c.chat_id}
-            for c in card.extra_contexts
-        ],
+        "extra_contexts": sanitized_extra_contexts,
     }
     return {
         "card_id": card.card_id,
@@ -444,19 +472,11 @@ def _vocabulary_row(card: ReWordCard, *, snapshot_id: str) -> dict[str, str]:
 
 
 def _export_item_rows(state: WorkspaceState) -> list[dict[str, str]]:
-    cards_by_id = {c.card_id: c for c in state.cards}
     rows: list[dict[str, str]] = []
     for seq, exp in enumerate(state.exports, start=1):
         export_kind = "emergency_csv" if exp.is_emergency else "primary_csv"
         for item in exp.items:
-            if item.version_id in exp.confirmed_version_ids:
-                conf_status = "confirmed"
-            else:
-                card = cards_by_id.get(item.card_id)
-                if card is not None and card.state is CardQueueState.IMPORTED:
-                    conf_status = "reconciled_by_snapshot"
-                else:
-                    conf_status = "pending"
+            conf_status = str(exp.status_for_version(item.version_id))
             exported_row: list[str] = list(item.payload.to_row())
             rows.append({
                 "export_item_id": f"{exp.export_id}:{item.version_id}",
@@ -690,8 +710,17 @@ def build_sheet_rows(state: WorkspaceState) -> dict[str, list[dict[str, str]]]:
 class _InMemoryStorageBase:
     """Internal state, guards, and simulation helpers for InMemoryDriveBackend."""
 
-    def __init__(self, *, initial_resources: Sequence[DriveResource] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        initial_resources: Sequence[DriveResource] = (),
+        before_commit_hook: Callable[[WorkspaceState], None] | None = None,
+    ) -> None:
         self.faults = DriveFaultConfig()
+        self._lock = threading.RLock()
+        self.before_commit_hook: Callable[[WorkspaceState], None] | None = (
+            before_commit_hook
+        )
         self._resources: dict[str, DriveResource] = {
             res.resource_id: res for res in initial_resources
         }
@@ -701,6 +730,11 @@ class _InMemoryStorageBase:
         self._version_history: list[WorkspaceState] = []
         self._pending_delayed_csv: tuple[str, int] | None = None
         self._id_counter = 0
+
+    def set_before_commit_hook(
+        self, hook: Callable[[WorkspaceState], None] | None
+    ) -> None:
+        self.before_commit_hook = hook
 
     def _next_id(self, prefix: str) -> str:
         while True:
@@ -842,119 +876,134 @@ class _InMemoryStorageBase:
         return self._create_workspace_child(folder_id, spec, owner), True
 
     def rename_resource(self, resource_id: str, new_name: str) -> DriveResource:
-        res = self._resources[resource_id]
-        updated = replace(res, name=new_name)
-        self._resources[resource_id] = updated
-        return updated
+        with self._lock:
+            res = self._resources[resource_id]
+            updated = replace(res, name=new_name)
+            self._resources[resource_id] = updated
+            return updated
 
     def swap_resource_with_new_id(
         self, resource_id: str, new_id: str | None = None
     ) -> DriveResource:
-        res = self._resources.pop(resource_id)
-        replacement_id = new_id or self._next_id("swapped")
-        swapped = replace(res, resource_id=replacement_id)
-        self._resources[replacement_id] = swapped
-        if resource_id in self._csv_contents:
-            self._csv_contents[replacement_id] = self._csv_contents.pop(resource_id)
-        return swapped
+        with self._lock:
+            res = self._resources.pop(resource_id)
+            replacement_id = new_id or self._next_id("swapped")
+            swapped = replace(res, resource_id=replacement_id)
+            self._resources[replacement_id] = swapped
+            if resource_id in self._csv_contents:
+                self._csv_contents[replacement_id] = self._csv_contents.pop(resource_id)
+            return swapped
 
     def change_resource_owner(self, resource_id: str, new_owner: str) -> DriveResource:
-        res = self._resources[resource_id]
-        updated = replace(res, owner=new_owner)
-        self._resources[resource_id] = updated
-        return updated
+        with self._lock:
+            res = self._resources[resource_id]
+            updated = replace(res, owner=new_owner)
+            self._resources[resource_id] = updated
+            return updated
 
     def move_resource_outside_workspace(
         self, resource_id: str, new_parent_id: str = "external-folder"
     ) -> DriveResource:
-        res = self._resources[resource_id]
-        updated = replace(res, parent_id=new_parent_id)
-        self._resources[resource_id] = updated
-        return updated
+        with self._lock:
+            res = self._resources[resource_id]
+            updated = replace(res, parent_id=new_parent_id)
+            self._resources[resource_id] = updated
+            return updated
 
     def delete_resource(self, resource_id: str, *, permanent: bool = True) -> None:
-        if permanent:
-            self._resources.pop(resource_id, None)
-            self._csv_contents.pop(resource_id, None)
-            self._backup_contents.pop(resource_id, None)
-            return
-        res = self._resources.get(resource_id)
-        if res is not None:
-            self._resources[resource_id] = replace(res, trashed=True)
+        with self._lock:
+            if permanent:
+                self._resources.pop(resource_id, None)
+                self._csv_contents.pop(resource_id, None)
+                self._backup_contents.pop(resource_id, None)
+                return
+            res = self._resources.get(resource_id)
+            if res is not None:
+                self._resources[resource_id] = replace(res, trashed=True)
 
     def corrupt_database(self) -> None:
-        self.faults.database_corrupted = True
+        with self._lock:
+            self.faults.database_corrupted = True
 
     def add_ambiguous_folder(
         self, *, owner: str = "user@example.com", name: str = "ReWord"
     ) -> DriveResource:
-        folder = DriveResource(
-            resource_id=self._next_id("folder"),
-            name=name,
-            kind=DriveResourceKind.FOLDER,
-            owner=owner,
-            parent_id=None,
-        )
-        self._resources[folder.resource_id] = folder
-        return folder
+        with self._lock:
+            folder = DriveResource(
+                resource_id=self._next_id("folder"),
+                name=name,
+                kind=DriveResourceKind.FOLDER,
+                owner=owner,
+                parent_id=None,
+            )
+            self._resources[folder.resource_id] = folder
+            return folder
 
     def list_resources(self) -> tuple[DriveResource, ...]:
-        return tuple(self._resources.values())
+        with self._lock:
+            return tuple(self._resources.values())
 
     def get_resource(self, resource_id: str) -> DriveResource | None:
-        return self._resources.get(resource_id)
+        with self._lock:
+            return self._resources.get(resource_id)
 
 
 class InMemoryDriveBackend(_InMemoryStorageBase):
     """In-memory Drive/Sheets gateway simulating resource guards and faults."""
 
     def verify_resource_guards(self) -> None:
-        self._require_available()
-        state = self._require_state()
-        settings = state.settings
+        with self._lock:
+            self._require_available()
+            state = self._require_state()
+            settings = state.settings
 
-        self._check_id_swap(
-            settings.folder_id, _WORKSPACE_FOLDER_NAME, DriveResourceKind.FOLDER, None
-        )
-        folder = self._resources.get(settings.folder_id)
-        if folder is None or folder.trashed:
-            raise DatabaseRecoveryRequiredError.missing()
-        if folder.owner != settings.folder_owner:
-            raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
-        if folder.parent_id is not None:
-            raise ResourceIntegrityError.moved_outside_workspace(_WORKSPACE_FOLDER_NAME)
+            self._check_id_swap(
+                settings.folder_id,
+                _WORKSPACE_FOLDER_NAME,
+                DriveResourceKind.FOLDER,
+                None,
+            )
+            folder = self._resources.get(settings.folder_id)
+            if folder is None or folder.trashed:
+                raise DatabaseRecoveryRequiredError.missing()
+            if folder.owner != settings.folder_owner:
+                raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
+            if folder.parent_id is not None:
+                raise ResourceIntegrityError.moved_outside_workspace(
+                    _WORKSPACE_FOLDER_NAME
+                )
 
-        if self.faults.database_corrupted:
-            raise DatabaseRecoveryRequiredError.corrupted()
+            if self.faults.database_corrupted:
+                raise DatabaseRecoveryRequiredError.corrupted()
 
-        self._verify_owned_workspace_child(
-            settings.database_id,
-            _DATABASE_NAME,
-            DriveResourceKind.SPREADSHEET,
-            settings,
-            allow_missing=False,
-        )
-        self._verify_owned_workspace_child(
-            settings.csv_file_id,
-            _CSV_NAME,
-            DriveResourceKind.CSV_FILE,
-            settings,
-            allow_missing=True,
-        )
-        self._verify_owned_workspace_child(
-            settings.backup_folder_id,
-            _BACKUP_FOLDER_NAME,
-            DriveResourceKind.FOLDER,
-            settings,
-            allow_missing=True,
-        )
-        self._verify_owned_workspace_child(
-            settings.archive_folder_id,
-            _ARCHIVE_FOLDER_NAME,
-            DriveResourceKind.FOLDER,
-            settings,
-            allow_missing=True,
-        )
+            self._verify_owned_workspace_child(
+                settings.database_id,
+                _DATABASE_NAME,
+                DriveResourceKind.SPREADSHEET,
+                settings,
+                allow_missing=False,
+            )
+            self._verify_owned_workspace_child(
+                settings.csv_file_id,
+                _CSV_NAME,
+                DriveResourceKind.CSV_FILE,
+                settings,
+                allow_missing=True,
+            )
+            self._verify_owned_workspace_child(
+                settings.backup_folder_id,
+                _BACKUP_FOLDER_NAME,
+                DriveResourceKind.FOLDER,
+                settings,
+                allow_missing=True,
+            )
+            self._verify_owned_workspace_child(
+                settings.archive_folder_id,
+                _ARCHIVE_FOLDER_NAME,
+                DriveResourceKind.FOLDER,
+                settings,
+                allow_missing=True,
+            )
 
     def _ensure_existing_child(
         self, *, resource_id: str, folder_id: str, spec: _ChildSpec, owner: str
@@ -1060,407 +1109,431 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
         now: datetime,
         preferred_folder_id: str | None = None,
     ) -> WorkspaceSetupResult:
-        self._require_available()
-        _ = now.tzinfo
-        if self._state is not None:
-            return self._setup_existing_workspace(
-                preferred_folder_id=preferred_folder_id
+        with self._lock:
+            self._require_available()
+            _ = now.tzinfo
+            if self._state is not None:
+                return self._setup_existing_workspace(
+                    preferred_folder_id=preferred_folder_id
+                )
+            if self.faults.database_corrupted:
+                raise DatabaseRecoveryRequiredError.corrupted()
+
+            created: list[str] = []
+            existing: list[str] = []
+            folder, folder_created = self._resolve_root_folder(
+                owner=owner, preferred_folder_id=preferred_folder_id
             )
-        if self.faults.database_corrupted:
-            raise DatabaseRecoveryRequiredError.corrupted()
+            (created if folder_created else existing).append(_WORKSPACE_FOLDER_NAME)
 
-        created: list[str] = []
-        existing: list[str] = []
-        folder, folder_created = self._resolve_root_folder(
-            owner=owner, preferred_folder_id=preferred_folder_id
-        )
-        (created if folder_created else existing).append(_WORKSPACE_FOLDER_NAME)
-
-        specs = (
-            _ChildSpec(_BACKUP_FOLDER_NAME, DriveResourceKind.FOLDER, "backup"),
-            _ChildSpec(_ARCHIVE_FOLDER_NAME, DriveResourceKind.FOLDER, "archive"),
-            _ChildSpec(_DATABASE_NAME, DriveResourceKind.SPREADSHEET, "db"),
-            _ChildSpec(_CSV_NAME, DriveResourceKind.CSV_FILE, "csv"),
-        )
-        resolved: dict[str, DriveResource] = {}
-        for spec in specs:
-            child, was_created = self._resolve_or_create_child(
-                folder_id=folder.resource_id, spec=spec, owner=owner
+            specs = (
+                _ChildSpec(_BACKUP_FOLDER_NAME, DriveResourceKind.FOLDER, "backup"),
+                _ChildSpec(_ARCHIVE_FOLDER_NAME, DriveResourceKind.FOLDER, "archive"),
+                _ChildSpec(_DATABASE_NAME, DriveResourceKind.SPREADSHEET, "db"),
+                _ChildSpec(_CSV_NAME, DriveResourceKind.CSV_FILE, "csv"),
             )
-            resolved[spec.name] = child
-            (created if was_created else existing).append(spec.name)
+            resolved: dict[str, DriveResource] = {}
+            for spec in specs:
+                child, was_created = self._resolve_or_create_child(
+                    folder_id=folder.resource_id, spec=spec, owner=owner
+                )
+                resolved[spec.name] = child
+                (created if was_created else existing).append(spec.name)
 
-        csv_file = resolved[_CSV_NAME]
-        self._csv_contents.setdefault(csv_file.resource_id, "")
-        settings = WorkspaceSettings(
-            folder_id=folder.resource_id,
-            folder_owner=owner,
-            database_id=resolved[_DATABASE_NAME].resource_id,
-            csv_file_id=csv_file.resource_id,
-            csv_link=_make_csv_link(csv_file.resource_id),
-            backup_folder_id=resolved[_BACKUP_FOLDER_NAME].resource_id,
-            archive_folder_id=resolved[_ARCHIVE_FOLDER_NAME].resource_id,
-            csv_sync_state=CsvSyncState.SYNCED,
-            last_synced_queue_hash=compute_csv_sha256(""),
-        )
-        initial_state = WorkspaceState(settings=settings, revision=0)
-        self._state = initial_state
-        self._version_history.append(initial_state)
+            csv_file = resolved[_CSV_NAME]
+            self._csv_contents.setdefault(csv_file.resource_id, "")
+            settings = WorkspaceSettings(
+                folder_id=folder.resource_id,
+                folder_owner=owner,
+                database_id=resolved[_DATABASE_NAME].resource_id,
+                csv_file_id=csv_file.resource_id,
+                csv_link=_make_csv_link(csv_file.resource_id),
+                backup_folder_id=resolved[_BACKUP_FOLDER_NAME].resource_id,
+                archive_folder_id=resolved[_ARCHIVE_FOLDER_NAME].resource_id,
+                csv_sync_state=CsvSyncState.SYNCED,
+                last_synced_queue_hash=compute_csv_sha256(""),
+            )
+            initial_state = WorkspaceState(settings=settings, revision=0)
+            self._state = initial_state
+            self._version_history.append(initial_state)
 
-        csv_verified = self._verify_or_sync_csv_during_setup(initial_state)
-        final_state = self._require_state()
-        return WorkspaceSetupResult(
-            settings=final_state.settings,
-            created_resources=tuple(created),
-            existing_resources=tuple(existing),
-            csv_verified=csv_verified,
-            needs_snapshot_prompt=final_state.settings.active_snapshot_id is None,
-        )
+            csv_verified = self._verify_or_sync_csv_during_setup(initial_state)
+            final_state = self._require_state()
+            return WorkspaceSetupResult(
+                settings=final_state.settings,
+                created_resources=tuple(created),
+                existing_resources=tuple(existing),
+                csv_verified=csv_verified,
+                needs_snapshot_prompt=final_state.settings.active_snapshot_id is None,
+            )
 
     def load_state(self) -> WorkspaceState:
-        self.verify_resource_guards()
-        return self._require_state()
+        with self._lock:
+            self.verify_resource_guards()
+            return self._require_state()
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]:
-        self._require_available()
-        return tuple(self._version_history)
+        with self._lock:
+            self._require_available()
+            return tuple(self._version_history)
 
-    def commit_state(self, state: WorkspaceState) -> WorkspaceState:
-        self.verify_resource_guards()
-        current = self._require_state()
-        committed = replace(state, revision=current.revision + 1)
-        self._state = committed
-        self._version_history.append(committed)
-        if self.faults.fail_after_state_commit:
-            self.faults.fail_after_state_commit = False
-            raise LostWriteResponseError.after_commit(committed.revision)
-        return committed
+    def commit_state(
+        self, state: WorkspaceState, *, expected_revision: int | None = None
+    ) -> WorkspaceState:
+        hook = self.before_commit_hook
+        if hook is not None:
+            hook(state)
+        with self._lock:
+            self.verify_resource_guards()
+            current = self._require_state()
+            expected = (
+                state.revision if expected_revision is None else expected_revision
+            )
+            if expected != current.revision:
+                raise OptimisticLockError.conflict(expected, current.revision)
+            committed = replace(state, revision=current.revision + 1)
+            self._state = committed
+            self._version_history.append(committed)
+            if self.faults.fail_after_state_commit:
+                self.faults.fail_after_state_commit = False
+                raise LostWriteResponseError.after_commit(committed.revision)
+            return committed
 
     def write_csv(self, csv_text: str, *, queue_revision: int) -> str:
-        self.verify_resource_guards()
-        state = self._require_state()
-        csv_res = self._resources.get(state.settings.csv_file_id)
-        if csv_res is None or csv_res.trashed:
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
-            )
-            raise CsvWriteError.missing()
+        with self._lock:
+            self.verify_resource_guards()
+            state = self._require_state()
+            csv_res = self._resources.get(state.settings.csv_file_id)
+            if csv_res is None or csv_res.trashed:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
+                )
+                raise CsvWriteError.missing()
 
-        if self.faults.fail_csv_write:
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.STALE)
-            )
-            raise CsvWriteError.write_failed()
+            if self.faults.fail_csv_write:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.STALE)
+                )
+                raise CsvWriteError.write_failed()
 
-        if self.faults.delay_next_csv_write:
-            self.faults.delay_next_csv_write = False
-            self._pending_delayed_csv = (csv_text, queue_revision)
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.UNVERIFIED)
-            )
-            raise CsvWriteError.delayed_unverified()
+            if self.faults.delay_next_csv_write:
+                self.faults.delay_next_csv_write = False
+                self._pending_delayed_csv = (csv_text, queue_revision)
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.UNVERIFIED)
+                )
+                raise CsvWriteError.delayed_unverified()
 
-        if queue_revision < state.revision:
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.STALE)
-            )
-            raise CsvWriteError.stale_revision(queue_revision, state.revision)
+            if queue_revision < state.revision:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.STALE)
+                )
+                raise CsvWriteError.stale_revision(queue_revision, state.revision)
 
-        expected_hash = compute_csv_sha256(csv_text)
-        self._csv_contents[csv_res.resource_id] = csv_text
-        written = self._csv_contents.get(csv_res.resource_id, "")
-        if compute_csv_sha256(written) != expected_hash:
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.UNVERIFIED)
-            )
-            raise CsvWriteError.verification_mismatch()
+            expected_hash = compute_csv_sha256(csv_text)
+            self._csv_contents[csv_res.resource_id] = csv_text
+            written = self._csv_contents.get(csv_res.resource_id, "")
+            if compute_csv_sha256(written) != expected_hash:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.UNVERIFIED)
+                )
+                raise CsvWriteError.verification_mismatch()
 
-        self._update_settings(
-            replace(
-                state.settings,
-                csv_sync_state=CsvSyncState.SYNCED,
-                last_synced_queue_hash=expected_hash,
+            self._update_settings(
+                replace(
+                    state.settings,
+                    csv_sync_state=CsvSyncState.SYNCED,
+                    last_synced_queue_hash=expected_hash,
+                )
             )
-        )
-        return state.settings.csv_link
+            return state.settings.csv_link
 
     def rebuild_csv(self) -> str:
-        state = self.load_state()
-        csv_text = _serialize_queue(state)
-        return self.write_csv(csv_text, queue_revision=state.revision)
+        with self._lock:
+            state = self.load_state()
+            csv_text = _serialize_queue(state)
+            return self.write_csv(csv_text, queue_revision=state.revision)
 
     def restore_deleted_csv(self, *, confirmed: bool) -> tuple[str, bool]:
-        self._require_available()
-        if not confirmed:
-            raise DestructiveConfirmationRequiredError.csv_restore()
+        with self._lock:
+            self._require_available()
+            if not confirmed:
+                raise DestructiveConfirmationRequiredError.csv_restore()
 
-        state = self.load_state()
-        csv_res = self._resources.get(state.settings.csv_file_id)
-        link_changed = False
+            state = self.load_state()
+            csv_res = self._resources.get(state.settings.csv_file_id)
+            link_changed = False
 
-        if csv_res is None:
-            new_csv = self._create_workspace_child(
-                state.settings.folder_id,
-                _ChildSpec(_CSV_NAME, DriveResourceKind.CSV_FILE, "csv"),
-                state.settings.folder_owner,
-            )
-            self._csv_contents[new_csv.resource_id] = ""
-            updated_settings = replace(
-                state.settings,
-                csv_file_id=new_csv.resource_id,
-                csv_link=_make_csv_link(new_csv.resource_id),
-            )
-            self._update_settings(updated_settings)
-            link_changed = True
-        elif csv_res.trashed:
-            self._resources[csv_res.resource_id] = replace(csv_res, trashed=False)
+            if csv_res is None:
+                new_csv = self._create_workspace_child(
+                    state.settings.folder_id,
+                    _ChildSpec(_CSV_NAME, DriveResourceKind.CSV_FILE, "csv"),
+                    state.settings.folder_owner,
+                )
+                self._csv_contents[new_csv.resource_id] = ""
+                updated_settings = replace(
+                    state.settings,
+                    csv_file_id=new_csv.resource_id,
+                    csv_link=_make_csv_link(new_csv.resource_id),
+                )
+                self._update_settings(updated_settings)
+                link_changed = True
+            elif csv_res.trashed:
+                self._resources[csv_res.resource_id] = replace(csv_res, trashed=False)
 
-        link = self.rebuild_csv()
-        return link, link_changed
+            link = self.rebuild_csv()
+            return link, link_changed
 
     def restore_database_from_version(
         self, version_index: int = -1, *, confirmed: bool
     ) -> WorkspaceState:
-        self._require_available()
-        if not confirmed:
-            raise DestructiveConfirmationRequiredError.database_restore()
+        with self._lock:
+            self._require_available()
+            if not confirmed:
+                raise DestructiveConfirmationRequiredError.database_restore()
 
-        try:
-            target = self._version_history[version_index]
-        except IndexError as exc:
-            raise DatabaseRecoveryRequiredError.no_version(version_index) from exc
+            try:
+                target = self._version_history[version_index]
+            except IndexError as exc:
+                raise DatabaseRecoveryRequiredError.no_version(version_index) from exc
 
-        folder = self._resources.get(target.settings.folder_id)
-        if folder is None or folder.trashed:
-            self._resources[target.settings.folder_id] = DriveResource(
-                resource_id=target.settings.folder_id,
-                name=_WORKSPACE_FOLDER_NAME,
-                kind=DriveResourceKind.FOLDER,
-                owner=target.settings.folder_owner,
-                parent_id=None,
+            folder = self._resources.get(target.settings.folder_id)
+            if folder is None or folder.trashed:
+                self._resources[target.settings.folder_id] = DriveResource(
+                    resource_id=target.settings.folder_id,
+                    name=_WORKSPACE_FOLDER_NAME,
+                    kind=DriveResourceKind.FOLDER,
+                    owner=target.settings.folder_owner,
+                    parent_id=None,
+                )
+
+            db_res = self._resources.get(target.settings.database_id)
+            if db_res is None or db_res.trashed:
+                self._resources[target.settings.database_id] = DriveResource(
+                    resource_id=target.settings.database_id,
+                    name=_DATABASE_NAME,
+                    kind=DriveResourceKind.SPREADSHEET,
+                    owner=target.settings.folder_owner,
+                    parent_id=target.settings.folder_id,
+                )
+
+            self.faults.database_corrupted = False
+            expected_csv = _serialize_queue(target)
+            csv_res = self._resources.get(target.settings.csv_file_id)
+            if csv_res is None or csv_res.trashed:
+                sync_state = CsvSyncState.MISSING
+            elif self._csv_contents.get(csv_res.resource_id) == expected_csv:
+                sync_state = CsvSyncState.SYNCED
+            else:
+                sync_state = CsvSyncState.STALE
+
+            restored = replace(
+                target, settings=replace(target.settings, csv_sync_state=sync_state)
             )
-
-        db_res = self._resources.get(target.settings.database_id)
-        if db_res is None or db_res.trashed:
-            self._resources[target.settings.database_id] = DriveResource(
-                resource_id=target.settings.database_id,
-                name=_DATABASE_NAME,
-                kind=DriveResourceKind.SPREADSHEET,
-                owner=target.settings.folder_owner,
-                parent_id=target.settings.folder_id,
-            )
-
-        self.faults.database_corrupted = False
-        expected_csv = _serialize_queue(target)
-        csv_res = self._resources.get(target.settings.csv_file_id)
-        if csv_res is None or csv_res.trashed:
-            sync_state = CsvSyncState.MISSING
-        elif self._csv_contents.get(csv_res.resource_id) == expected_csv:
-            sync_state = CsvSyncState.SYNCED
-        else:
-            sync_state = CsvSyncState.STALE
-
-        restored = replace(
-            target, settings=replace(target.settings, csv_sync_state=sync_state)
-        )
-        self._state = restored
-        self._version_history.append(restored)
-        return restored
+            self._state = restored
+            self._version_history.append(restored)
+            return restored
 
     def read_csv(self) -> str:
-        self.verify_resource_guards()
-        state = self._require_state()
-        csv_res = self._resources.get(state.settings.csv_file_id)
-        if csv_res is None or csv_res.trashed:
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
-            )
-            raise CsvWriteError.missing()
-        return self._csv_contents.get(csv_res.resource_id, "")
+        with self._lock:
+            self.verify_resource_guards()
+            state = self._require_state()
+            csv_res = self._resources.get(state.settings.csv_file_id)
+            if csv_res is None or csv_res.trashed:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
+                )
+                raise CsvWriteError.missing()
+            return self._csv_contents.get(csv_res.resource_id, "")
 
     def get_verified_csv_link(self) -> str | None:
-        try:
-            self.verify_resource_guards()
-        except WorkspaceError:
-            return None
-        state = self._state
-        if state is None:
-            return None
-        csv_res = self._resources.get(state.settings.csv_file_id)
-        if csv_res is None or csv_res.trashed:
-            return None
-        if state.settings.csv_sync_state != CsvSyncState.SYNCED:
-            return None
-        expected_csv = _serialize_queue(state)
-        if self._csv_contents.get(csv_res.resource_id) != expected_csv:
-            return None
-        return state.settings.csv_link
+        with self._lock:
+            try:
+                self.verify_resource_guards()
+            except WorkspaceError:
+                return None
+            state = self._state
+            if state is None:
+                return None
+            csv_res = self._resources.get(state.settings.csv_file_id)
+            if csv_res is None or csv_res.trashed:
+                return None
+            if state.settings.csv_sync_state != CsvSyncState.SYNCED:
+                return None
+            expected_csv = _serialize_queue(state)
+            if self._csv_contents.get(csv_res.resource_id) != expected_csv:
+                return None
+            return state.settings.csv_link
 
     def get_status(self, *, now: datetime) -> WorkspaceStatus:
-        if self.faults.drive_unavailable:
-            return WorkspaceStatus(
-                db_available=False,
-                csv_sync_state=CsvSyncState.UNVERIFIED,
-                csv_link=None,
-                queue_size=0,
-                active_snapshot_id=None,
-                snapshot_age_days=None,
-                snapshot_missing=True,
-                warnings=("Google Drive is unavailable",),
-            )
-        if self._state is None:
-            return WorkspaceStatus(
-                db_available=False,
-                csv_sync_state=CsvSyncState.MISSING,
-                csv_link=None,
-                queue_size=0,
-                active_snapshot_id=None,
-                snapshot_age_days=None,
-                snapshot_missing=True,
-                warnings=("Workspace is not initialized",),
-            )
+        with self._lock:
+            if self.faults.drive_unavailable:
+                return WorkspaceStatus(
+                    db_available=False,
+                    csv_sync_state=CsvSyncState.UNVERIFIED,
+                    csv_link=None,
+                    queue_size=0,
+                    active_snapshot_id=None,
+                    snapshot_age_days=None,
+                    snapshot_missing=True,
+                    warnings=("Google Drive is unavailable",),
+                )
+            if self._state is None:
+                return WorkspaceStatus(
+                    db_available=False,
+                    csv_sync_state=CsvSyncState.MISSING,
+                    csv_link=None,
+                    queue_size=0,
+                    active_snapshot_id=None,
+                    snapshot_age_days=None,
+                    snapshot_missing=True,
+                    warnings=("Workspace is not initialized",),
+                )
 
-        try:
-            self.verify_resource_guards()
-        except WorkspaceError as exc:
+            try:
+                self.verify_resource_guards()
+            except WorkspaceError as exc:
+                return WorkspaceStatus(
+                    db_available=False,
+                    csv_sync_state=CsvSyncState.UNVERIFIED,
+                    csv_link=None,
+                    queue_size=0,
+                    active_snapshot_id=self._state.settings.active_snapshot_id,
+                    snapshot_age_days=None,
+                    snapshot_missing=self._state.settings.active_snapshot_id is None,
+                    warnings=(str(exc),),
+                )
+
+            state = self._state
+            queue_size = sum(
+                1 for card in state.cards if card.state == CardQueueState.QUEUED
+            )
+            snapshot_missing, snapshot_age_days, warnings = _compute_snapshot_status(
+                state, now
+            )
+            csv_res = self._resources.get(state.settings.csv_file_id)
+            if csv_res is None or csv_res.trashed:
+                csv_sync_state = CsvSyncState.MISSING
+                csv_link: str | None = None
+                warnings.append("ReWord.csv is missing; restore or rebuild from queue")
+            else:
+                csv_sync_state = state.settings.csv_sync_state
+                expected_csv = _serialize_queue(state)
+                if (
+                    csv_sync_state == CsvSyncState.SYNCED
+                    and self._csv_contents.get(csv_res.resource_id) != expected_csv
+                ):
+                    csv_sync_state = CsvSyncState.STALE
+                csv_link = (
+                    state.settings.csv_link
+                    if csv_sync_state == CsvSyncState.SYNCED
+                    else None
+                )
+                if csv_sync_state == CsvSyncState.STALE:
+                    warnings.append("ReWord.csv is stale; run rebuild_csv to resync")
+                elif csv_sync_state == CsvSyncState.UNVERIFIED:
+                    warnings.append("ReWord.csv write is unverified; run rebuild_csv")
+
             return WorkspaceStatus(
-                db_available=False,
-                csv_sync_state=CsvSyncState.UNVERIFIED,
-                csv_link=None,
-                queue_size=0,
-                active_snapshot_id=self._state.settings.active_snapshot_id,
-                snapshot_age_days=None,
-                snapshot_missing=self._state.settings.active_snapshot_id is None,
-                warnings=(str(exc),),
+                db_available=True,
+                csv_sync_state=csv_sync_state,
+                csv_link=csv_link,
+                queue_size=queue_size,
+                active_snapshot_id=state.settings.active_snapshot_id,
+                snapshot_age_days=snapshot_age_days,
+                snapshot_missing=snapshot_missing,
+                warnings=tuple(warnings),
             )
-
-        state = self._state
-        queue_size = sum(
-            1 for card in state.cards if card.state == CardQueueState.QUEUED
-        )
-        snapshot_missing, snapshot_age_days, warnings = _compute_snapshot_status(
-            state, now
-        )
-        csv_res = self._resources.get(state.settings.csv_file_id)
-        if csv_res is None or csv_res.trashed:
-            csv_sync_state = CsvSyncState.MISSING
-            csv_link: str | None = None
-            warnings.append("ReWord.csv is missing; restore or rebuild from queue")
-        else:
-            csv_sync_state = state.settings.csv_sync_state
-            expected_csv = _serialize_queue(state)
-            if (
-                csv_sync_state == CsvSyncState.SYNCED
-                and self._csv_contents.get(csv_res.resource_id) != expected_csv
-            ):
-                csv_sync_state = CsvSyncState.STALE
-            csv_link = (
-                state.settings.csv_link
-                if csv_sync_state == CsvSyncState.SYNCED
-                else None
-            )
-            if csv_sync_state == CsvSyncState.STALE:
-                warnings.append("ReWord.csv is stale; run rebuild_csv to resync")
-            elif csv_sync_state == CsvSyncState.UNVERIFIED:
-                warnings.append("ReWord.csv write is unverified; run rebuild_csv")
-
-        return WorkspaceStatus(
-            db_available=True,
-            csv_sync_state=csv_sync_state,
-            csv_link=csv_link,
-            queue_size=queue_size,
-            active_snapshot_id=state.settings.active_snapshot_id,
-            snapshot_age_days=snapshot_age_days,
-            snapshot_missing=snapshot_missing,
-            warnings=tuple(warnings),
-        )
 
     def save_backup_copy(
         self, filename: str, content: bytes, *, owner: str
     ) -> DriveResource:
-        self.verify_resource_guards()
-        state = self._require_state()
-        settings = state.settings
-        if owner != settings.folder_owner:
-            raise ResourceIntegrityError.owner_changed(_BACKUP_FOLDER_NAME)
+        with self._lock:
+            self.verify_resource_guards()
+            state = self._require_state()
+            settings = state.settings
+            if owner != settings.folder_owner:
+                raise ResourceIntegrityError.owner_changed(_BACKUP_FOLDER_NAME)
 
-        backup_folder = self._resources.get(settings.backup_folder_id)
-        if (
-            backup_folder is None
-            or backup_folder.trashed
-            or backup_folder.parent_id != settings.folder_id
-            or backup_folder.owner != settings.folder_owner
-        ):
-            raise ResourceIntegrityError.backup_folder_invalid()
+            backup_folder = self._resources.get(settings.backup_folder_id)
+            if (
+                backup_folder is None
+                or backup_folder.trashed
+                or backup_folder.parent_id != settings.folder_id
+                or backup_folder.owner != settings.folder_owner
+            ):
+                raise ResourceIntegrityError.backup_folder_invalid()
 
-        backup_res = DriveResource(
-            resource_id=self._next_id("backup-file"),
-            name=filename,
-            kind=DriveResourceKind.BACKUP_FILE,
-            owner=owner,
-            parent_id=backup_folder.resource_id,
-        )
-        self._resources[backup_res.resource_id] = backup_res
-        self._backup_contents[backup_res.resource_id] = content
-        return backup_res
+            backup_res = DriveResource(
+                resource_id=self._next_id("backup-file"),
+                name=filename,
+                kind=DriveResourceKind.BACKUP_FILE,
+                owner=owner,
+                parent_id=backup_folder.resource_id,
+            )
+            self._resources[backup_res.resource_id] = backup_res
+            self._backup_contents[backup_res.resource_id] = content
+            return backup_res
 
     def trash_backup_copy(self, file_id: str, *, confirmed: bool) -> DriveResource:
-        self._require_available()
-        if not confirmed:
-            raise DestructiveConfirmationRequiredError.backup_trash()
-        self.verify_resource_guards()
-        state = self._require_state()
-        settings = state.settings
+        with self._lock:
+            self._require_available()
+            if not confirmed:
+                raise DestructiveConfirmationRequiredError.backup_trash()
+            self.verify_resource_guards()
+            state = self._require_state()
+            settings = state.settings
 
-        target = self._resources.get(file_id)
-        if target is None:
-            raise ResourceIntegrityError.backup_not_found(file_id)
-        if (
-            target.kind != DriveResourceKind.BACKUP_FILE
-            or target.parent_id != settings.backup_folder_id
-            or target.owner != settings.folder_owner
-        ):
-            raise ResourceIntegrityError.outside_backup_folder()
+            target = self._resources.get(file_id)
+            if target is None:
+                raise ResourceIntegrityError.backup_not_found(file_id)
+            if (
+                target.kind != DriveResourceKind.BACKUP_FILE
+                or target.parent_id != settings.backup_folder_id
+                or target.owner != settings.folder_owner
+            ):
+                raise ResourceIntegrityError.outside_backup_folder()
 
-        trashed_res = replace(target, trashed=True)
-        self._resources[file_id] = trashed_res
-        return trashed_res
+            trashed_res = replace(target, trashed=True)
+            self._resources[file_id] = trashed_res
+            return trashed_res
 
     def flush_delayed_csv_write(self) -> CsvSyncState | None:
-        self._require_available()
-        if self._pending_delayed_csv is None:
-            return None
+        with self._lock:
+            self._require_available()
+            if self._pending_delayed_csv is None:
+                return None
 
-        delayed_text, delayed_revision = self._pending_delayed_csv
-        self._pending_delayed_csv = None
-        self.verify_resource_guards()
-        state = self._require_state()
-        csv_res = self._resources.get(state.settings.csv_file_id)
-        if csv_res is None or csv_res.trashed:
+            delayed_text, delayed_revision = self._pending_delayed_csv
+            self._pending_delayed_csv = None
+            self.verify_resource_guards()
+            state = self._require_state()
+            csv_res = self._resources.get(state.settings.csv_file_id)
+            if csv_res is None or csv_res.trashed:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
+                )
+                raise CsvWriteError.missing()
+
+            self._csv_contents[csv_res.resource_id] = delayed_text
+            expected_csv = _serialize_queue(state)
+            is_stale = delayed_revision < state.revision or compute_csv_sha256(
+                delayed_text
+            ) != compute_csv_sha256(expected_csv)
+            if is_stale:
+                self._update_settings(
+                    replace(state.settings, csv_sync_state=CsvSyncState.STALE)
+                )
+                return CsvSyncState.STALE
+
             self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.MISSING)
+                replace(
+                    state.settings,
+                    csv_sync_state=CsvSyncState.SYNCED,
+                    last_synced_queue_hash=compute_csv_sha256(delayed_text),
+                )
             )
-            raise CsvWriteError.missing()
-
-        self._csv_contents[csv_res.resource_id] = delayed_text
-        expected_csv = _serialize_queue(state)
-        is_stale = delayed_revision < state.revision or compute_csv_sha256(
-            delayed_text
-        ) != compute_csv_sha256(expected_csv)
-        if is_stale:
-            self._update_settings(
-                replace(state.settings, csv_sync_state=CsvSyncState.STALE)
-            )
-            return CsvSyncState.STALE
-
-        self._update_settings(
-            replace(
-                state.settings,
-                csv_sync_state=CsvSyncState.SYNCED,
-                last_synced_queue_hash=compute_csv_sha256(delayed_text),
-            )
-        )
-        return CsvSyncState.SYNCED
+            return CsvSyncState.SYNCED
 
     @staticmethod
     def export_sheet_rows(state: WorkspaceState) -> dict[str, list[dict[str, str]]]:
