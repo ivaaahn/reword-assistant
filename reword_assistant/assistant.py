@@ -1798,10 +1798,18 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         setup_res, state, wrote_state = self._run_with_optimistic_retry(_attempt)
 
         q_size = _queue_size(state)
-        csv_link = setup_res.settings.csv_link if setup_res.csv_verified else None
+        verified_link = (
+            self.backend.get_verified_csv_link() if setup_res.csv_verified else None
+        )
+        csv_verified = (
+            setup_res.csv_verified
+            and verified_link is not None
+            and verified_link == state.settings.csv_link
+        )
+        csv_link = verified_link if csv_verified else None
         warnings = (
             ()
-            if setup_res.csv_verified
+            if csv_verified
             else (
                 "\u041d\u0435 удалось проверить целостность ReWord.csv при настройке.",
             )
@@ -1822,9 +1830,11 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             wrote_state=wrote_state,
             queue_size=q_size,
             csv_link=csv_link,
-            csv_stale=not setup_res.csv_verified,
+            csv_stale=not csv_verified,
             warnings=warnings,
         )
+        if csv_verified != setup_res.csv_verified:
+            setup_res = replace(setup_res, csv_verified=csv_verified)
         return setup_res, response
 
     def status(
@@ -2750,12 +2760,25 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             return None
         state = self.backend.load_state()
         distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
-        preserved_card_ids, _ = _resolve_skipped_card_ids(
+        preserved_card_ids, unresolved = _resolve_skipped_card_ids(
             distinct,
             cards_by_id,
             skipped_expressions=effective_skips,
             skipped_card_ids=effective_card_ids,
         )
+        if unresolved:
+            q_size = _queue_size(state)
+            return AssistantResponse(
+                message=(
+                    "\u041d\u0435 найдены в выгрузке пропущенные выражения: "
+                    f"{', '.join(unresolved)}. Вся очередь ({q_size} карточ.) "
+                    "сохранена без изменений."
+                ),
+                wrote_state=False,
+                needs_clarification=True,
+                queue_size=q_size,
+                csv_link=self.backend.get_verified_csv_link(),
+            )
 
         matched, stale_resp = self._match_disambiguation_considering_staleness(
             state=state,
@@ -2923,10 +2946,10 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         self, *, now: datetime, operation_id: str | None
     ) -> AssistantResponse:
         pending_ctx = self._load_pending_disambiguation_context()
-        use_single_pending = len(pending_ctx.export_ids) == 1
-        preserved_card_ids = pending_ctx.skipped_card_ids if use_single_pending else ()
+        use_pending = not pending_ctx.is_empty
+        preserved_card_ids = pending_ctx.skipped_card_ids if use_pending else ()
         preserved_legacy_skips = (
-            pending_ctx.legacy_skipped_expressions if use_single_pending else ()
+            pending_ctx.legacy_skipped_expressions if use_pending else ()
         )
         return self.confirm_import(
             skipped_expressions=preserved_legacy_skips,

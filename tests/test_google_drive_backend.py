@@ -2899,3 +2899,148 @@ def test_p1_legacy_7efb974_skipped_expressions_preserved_after_upgrade() -> None
         c.study_form
         for c in parse_cards(upgraded_backend.read_csv(), strict_quoting=True)
     ] == ["to wrap up"]
+
+
+def test_p1_moved_staged_csv_never_renamed_by_setup() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+    card1 = _make_rich_card()
+    backend.commit_state(replace(backend.load_state(), cards=(card1,)))
+    backend.rebuild_csv()
+
+    transport.files.pop(setup.settings.csv_file_id)
+
+    # Interrupt restore after Settings!E:J append so staged .tmp CSV is committed
+    # but NOT yet renamed to ReWord.csv.
+    transport.raise_os_error_on_batch_update = True
+    with pytest.raises(DriveUnavailableError):
+        backend.restore_deleted_csv(confirmed=True)
+    transport.raise_os_error_on_batch_update = False
+
+    staged_files = [
+        f
+        for f in transport.files.values()
+        if not f.trashed and f.name.startswith(".ReWord.csv.restore-")
+    ]
+    assert len(staged_files) == 1
+    staged_file = staged_files[0]
+    original_staged_name = staged_file.name
+
+    # Move staged CSV outside ReWord/ folder!
+    staged_file.parents = ["external-folder"]
+    req_before = len(transport.requests)
+
+    with pytest.raises(ResourceIntegrityError):
+        GoogleDriveSheetsBackend(transport).setup_workspace(owner=_OWNER, now=_NOW)
+
+    # MUST NOT rename or issue any mutating request on the moved file!
+    assert staged_file.name == original_staged_name
+    write_reqs = [
+        req
+        for req in transport.requests[req_before:]
+        if req.method in {"POST", "PATCH", "PUT", "DELETE"}
+    ]
+    assert not write_reqs
+
+
+def test_p1_setup_never_returns_verified_link_for_stale_csv_after_concurrent_add() -> (
+    None
+):
+    transport = FakeGoogleTransport()
+    chat1_backend = GoogleDriveSheetsBackend(transport)
+    chat1 = ReWordAssistant(chat1_backend, chat_id="setup-c1", owner=_OWNER)
+    chat1.setup(now=_NOW)
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-sc1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-sc2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    chat2_backend = GoogleDriveSheetsBackend(transport)
+    assert chat2_backend.connect_existing(owner=_OWNER) is not None
+    chat2 = ReWordAssistant(chat2_backend, chat_id="setup-c2", owner=_OWNER)
+    csv_id = chat1_backend.load_state().settings.csv_file_id
+    setup_backend = GoogleDriveSheetsBackend(transport)
+
+    # During setup's CSV download check, Chat 2 adds a 3rd card and CSV write fails!
+    added_third = False
+
+    def _add_third_during_setup(request: HttpRequest, _resp: HttpResponse) -> None:
+        nonlocal added_third
+        if (
+            not added_third
+            and request.method == "GET"
+            and f"/drive/v3/files/{csv_id}" in request.url
+            and "alt=media" in request.url
+        ):
+            added_third = True
+            chat2_backend.faults.fail_csv_write = True
+            chat2.add_expression(
+                CardDraftRequest(raw_expression="to double-check"),
+                operation_id="op-sc3",
+                now=_NOW + timedelta(minutes=2),
+            )
+            setup_backend.faults.fail_csv_write = True
+
+    transport.after_request_hook = _add_third_during_setup
+    try:
+        setup_res, setup_resp = ReWordAssistant(
+            setup_backend, chat_id="setup-runner", owner=_OWNER
+        ).setup(now=_NOW + timedelta(minutes=3))
+    finally:
+        transport.after_request_hook = None
+        setup_backend.faults.fail_csv_write = False
+
+    assert added_third is True
+    assert setup_resp.queue_size == _EXPECTED_VERSION_HISTORY_COUNT
+    assert setup_res.csv_verified is False
+    assert setup_resp.csv_link is None
+    assert setup_resp.csv_stale is True
+    assert len(parse_cards(transport.files[csv_id].content.decode("utf-8"))) == (
+        _EXPECTED_CONCURRENT_CARDS
+    )
+
+
+def test_p1_rebuild_csv_race_right_before_batch_update_never_returns_deleted_link() -> (
+    None
+):
+    transport = FakeGoogleTransport()
+    b_restore = GoogleDriveSheetsBackend(transport)
+    setup = b_restore.setup_workspace(owner=_OWNER, now=_NOW)
+    card1 = _make_rich_card()
+    b_restore.commit_state(replace(b_restore.load_state(), cards=(card1,)))
+    old_link = b_restore.rebuild_csv()
+
+    b_rebuild = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    old_csv_id = setup.settings.csv_file_id
+    raced = False
+
+    # Restore completes in the exact window right BEFORE b_rebuild's values:batchUpdate!
+    def _restore_before_batch_update(_request: HttpRequest) -> None:
+        nonlocal raced
+        if not raced:
+            raced = True
+            transport.before_batch_update_hook = None
+            transport.files.pop(old_csv_id)
+            b_restore.restore_deleted_csv(confirmed=True)
+
+    transport.before_batch_update_hook = _restore_before_batch_update
+    try:
+        with pytest.raises(CsvWriteError):
+            b_rebuild.rebuild_csv()
+    finally:
+        transport.before_batch_update_hook = None
+
+    assert raced is True
+    fresh = GoogleDriveSheetsBackend(transport)
+    connected = fresh.connect_existing(owner=_OWNER)
+    assert connected is not None
+    assert connected.settings.csv_file_id != old_csv_id
+    assert connected.settings.csv_link != old_link
+    assert fresh.get_verified_csv_link() == connected.settings.csv_link

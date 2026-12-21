@@ -3425,3 +3425,84 @@ def test_p1_2_confirm_previous_selects_second_of_three_not_first() -> None:
         "to wrap up",
         "to double-check",
     }
+
+
+def test_p1_repeat_confirm_all_preserves_pending_skip_exclusion() -> None:
+    backend, asst = _new_assistant(chat_id="repeat-skip-all")
+    asst.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-rsa-1",
+        now=_NOW,
+    )
+    asst.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-rsa-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    ask1 = asst.handle_message(
+        "Импортировал всё, кроме to double-check", now=_NOW + timedelta(minutes=2)
+    )
+    assert ask1.wrote_state is False
+    assert ask1.needs_clarification is True
+
+    # User writes "Импортировал" again -> MUST keep pending exclusion!
+    ask2 = asst.handle_message("Импортировал", now=_NOW + timedelta(minutes=3))
+    assert ask2.wrote_state is False
+    assert ask2.needs_clarification is True
+
+    # User replies "Последнюю" -> MUST leave "to double-check" in queue & CSV!
+    conf = asst.handle_message(
+        "Последнюю", operation_id="op-rsa-conf", now=_NOW + timedelta(minutes=4)
+    )
+    assert conf.wrote_state is True
+    assert conf.queue_size == 1
+    assert [c.current_version.payload.study_form for c in asst.get_queue()] == [
+        "to double-check"
+    ]
+    assert [c.study_form for c in parse_cards(backend.read_csv())] == [
+        "to double-check"
+    ]
+
+
+def test_p1_unknown_skip_on_stale_disambiguation_never_clears_queue() -> None:
+    backend = InMemoryDriveBackend()
+    chat1 = ReWordAssistant(backend, chat_id="stale-unk-1", owner=_OWNER)
+    chat2 = ReWordAssistant(backend, chat_id="stale-unk-2", owner=_OWNER)
+    chat1.setup(now=_NOW)
+
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-su-1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-su-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    ask = chat1.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask.wrote_state is False
+    assert ask.needs_clarification is True
+
+    # Chat 2 adds a 3rd card -> Chat 1's pending disambiguation is now stale.
+    chat2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-su-3",
+        now=_NOW + timedelta(minutes=3),
+    )
+
+    # Chat 1 sends "Импортировал последнюю, кроме to call off" (unknown card!).
+    unknown_resp = chat1.handle_message(
+        "Импортировал последнюю, кроме to call off", now=_NOW + timedelta(minutes=4)
+    )
+    assert unknown_resp.wrote_state is False
+    assert unknown_resp.needs_clarification is True
+    assert len(chat1.get_queue()) == _THREE
+
+    # Follow-up "Последнюю" MUST NOT clear the queue!
+    followup = chat1.handle_message("Последнюю", now=_NOW + timedelta(minutes=5))
+    assert followup.wrote_state is False
+    assert followup.needs_clarification is True
+    assert len(chat1.get_queue()) == _THREE
+    assert len(parse_cards(backend.read_csv())) == _THREE

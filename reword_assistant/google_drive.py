@@ -2386,6 +2386,19 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
         )
         updated = replace(current, settings=updated_settings)
         self._api.sheets_write_settings_rows(database_id, updated)
+        post_log, post_settings_map = self._read_remote_log_and_settings(database_id)
+        if post_log is not None and post_log.versions:
+            post_tip = post_log.versions[-1]
+            if (
+                post_tip.revision != expected_revision
+                or post_tip.settings.csv_file_id != expected_csv_file_id
+            ):
+                self._heal_materialized_sheets_if_needed(
+                    database_id, post_log, post_settings_map
+                )
+                self._settings = post_tip.settings
+                self._version_history = list(post_log.versions)
+                return None
         self._settings = updated_settings
         if self._version_history:
             self._version_history[-1] = updated
@@ -2521,6 +2534,14 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
             raise ResourceIntegrityError.id_swapped(_CSV_NAME)
         if matched is not None:
             return matched.file_id, True
+        csv_meta = self._api.drive_get_meta(
+            fresh_csv_id, allow_not_found=True, resource_label=_CSV_NAME
+        )
+        if csv_meta is not None and not csv_meta.trashed:
+            if csv_meta.owner != owner:
+                raise ResourceIntegrityError.owner_changed(_CSV_NAME)
+            if folder_id not in csv_meta.parents:
+                raise ResourceIntegrityError.moved_outside_workspace(_CSV_NAME)
         return fresh_csv_id, False
 
     def _resolve_workspace_csv_entry(
@@ -2671,9 +2692,25 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
                 settings=settings,
                 db_created=child_created_flags[_DATABASE_NAME],
             )
-            self._finalize_staged_csv_name_if_needed(state.settings.csv_file_id)
+            self.verify_resource_guards()
+            self._finalize_staged_csv_name_if_needed(state.settings)
             csv_verified = self._verify_or_sync_csv_during_setup(state)
             final_state = self._load_state_unlocked(heal=True)
+            if csv_verified and (
+                final_state.revision != state.revision
+                or final_state.settings.csv_file_id != state.settings.csv_file_id
+                or final_state.settings.csv_sync_state != CsvSyncState.SYNCED
+                or final_state.settings.last_synced_queue_hash
+                != compute_csv_sha256(_serialize_queue(final_state))
+            ):
+                csv_verified = self._verify_or_sync_csv_during_setup(final_state)
+                final_state = self._load_state_unlocked(heal=True)
+                if csv_verified and (
+                    final_state.settings.csv_sync_state != CsvSyncState.SYNCED
+                    or final_state.settings.last_synced_queue_hash
+                    != compute_csv_sha256(_serialize_queue(final_state))
+                ):
+                    csv_verified = False
             return WorkspaceSetupResult(
                 settings=final_state.settings,
                 created_resources=tuple(created),
@@ -3089,15 +3126,17 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
                 _serialize_queue(state), queue_revision=state.revision
             )
 
-    def _finalize_staged_csv_name_if_needed(self, csv_file_id: str) -> bool:
+    def _finalize_staged_csv_name_if_needed(self, settings: WorkspaceSettings) -> bool:
         csv_meta = self._api.drive_get_meta(
-            csv_file_id, allow_not_found=True, resource_label=_CSV_NAME
+            settings.csv_file_id, allow_not_found=True, resource_label=_CSV_NAME
         )
-        if (
-            csv_meta is not None
-            and not csv_meta.trashed
-            and csv_meta.name.startswith(_CSV_RESTORE_TMP_PREFIX)
-        ):
+        if csv_meta is None or csv_meta.trashed:
+            return False
+        if csv_meta.owner != settings.folder_owner:
+            raise ResourceIntegrityError.owner_changed(_CSV_NAME)
+        if settings.folder_id not in csv_meta.parents:
+            raise ResourceIntegrityError.moved_outside_workspace(_CSV_NAME)
+        if csv_meta.name.startswith(_CSV_RESTORE_TMP_PREFIX):
             self._api.drive_patch_metadata(
                 csv_meta.file_id, {"name": _CSV_NAME}, resource_label=_CSV_NAME
             )
@@ -3150,9 +3189,7 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
                             staged.file_id, {"trashed": True}, resource_label=_CSV_NAME
                         )
                 if latest.settings.csv_file_id != state.settings.csv_file_id:
-                    self._finalize_staged_csv_name_if_needed(
-                        latest.settings.csv_file_id
-                    )
+                    self._finalize_staged_csv_name_if_needed(latest.settings)
                     return
                 state = latest
                 continue
