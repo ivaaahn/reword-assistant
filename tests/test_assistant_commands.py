@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import threading
 from datetime import UTC, date, datetime, timedelta
@@ -2895,10 +2896,15 @@ def test_p0_5_single_export_guards_and_idempotent_confirm() -> None:
     assert assistant.get_queue() == ()
 
 
+def _chat_scope(chat_id: str) -> str:
+    return hashlib.sha256(chat_id.encode("utf-8")).hexdigest()[:16]
+
+
 def test_p0_5_non_confirmation_verbs_rejected_even_while_awaiting_disambiguation() -> (
     None
 ):
     backend, assistant = _new_assistant()
+    scope = _chat_scope(assistant.chat_id)
     assistant.add_expression(
         CardDraftRequest(raw_expression="to follow up on"),
         operation_id="op-p05v-1",
@@ -2915,7 +2921,10 @@ def test_p0_5_non_confirmation_verbs_rejected_even_while_awaiting_disambiguation
 
     ask = assistant.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
     assert ask.needs_clarification is True
-    assert backend.load_pending_disambiguation() == (exp1.export_id, exp2.export_id)
+    assert backend.load_pending_disambiguation(chat_scope=scope) == (
+        exp1.export_id,
+        exp2.export_id,
+    )
 
     for phrase in (
         f"Сохранил ссылку на {exp2.export_id}",
@@ -2940,11 +2949,12 @@ def test_p0_5_non_confirmation_verbs_rejected_even_while_awaiting_disambiguation
     assert [c.current_version.payload.study_form for c in assistant.get_queue()] == [
         "to wrap up"
     ]
-    assert backend.load_pending_disambiguation() == ()
+    assert backend.load_pending_disambiguation(chat_scope=scope) == ()
 
 
 def test_p0_6_cross_cli_disambiguation_persists_across_fresh_instances() -> None:
     backend = InMemoryDriveBackend()
+    scope_cli1 = _chat_scope("cli-1")
 
     # Instance 1 sets up, adds card 1 and card 2, and asks "Импортировал" -> 1 vs 2.
     cli_inst1 = ReWordAssistant(backend, chat_id="cli-1", owner=_OWNER)
@@ -2971,7 +2981,7 @@ def test_p0_6_cross_cli_disambiguation_persists_across_fresh_instances() -> None
     ask = cli_inst1.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
     assert ask.wrote_state is False
     assert ask.needs_clarification is True
-    assert len(backend.load_pending_disambiguation()) == _TWO
+    assert len(backend.load_pending_disambiguation(chat_scope=scope_cli1)) == _TWO
 
     # Instance 2 (another chat) adds card 3!
     cli_inst2 = ReWordAssistant(backend, chat_id="cli-2", owner=_OWNER)
@@ -2982,12 +2992,15 @@ def test_p0_6_cross_cli_disambiguation_persists_across_fresh_instances() -> None
     )
     assert len(cli_inst2.get_queue()) == _THREE
 
-    # Instance 3 (brand-new CLI invocation via run_cli!) replies "Последнюю":
-    # MUST NOT confirm all 3! Must refresh pending disambiguation & keep 3 cards.
+    # Instance 3 (brand-new CLI invocation for same chat_id="cli-1"!) replies
+    # "Последнюю": MUST NOT confirm all 3! Must refresh pending disambiguation.
     out = io.StringIO()
     err = io.StringIO()
     rc = run_cli(
-        ["--json", "command", "Последнюю"], backend=backend, stdout=out, stderr=err
+        ["--chat-id", "cli-1", "--json", "command", "Последнюю"],
+        backend=backend,
+        stdout=out,
+        stderr=err,
     )
     assert rc == 0
     assert not err.getvalue()
@@ -2996,11 +3009,11 @@ def test_p0_6_cross_cli_disambiguation_persists_across_fresh_instances() -> None
     assert cli3_data["needs_clarification"] is True
     assert cli3_data["queue_size"] == _THREE
     assert len(cli_inst2.get_queue()) == _THREE
-    assert len(backend.load_pending_disambiguation()) == _THREE
+    assert len(backend.load_pending_disambiguation(chat_scope=scope_cli1)) == _THREE
 
-    # Instance 4 (brand-new ReWordAssistant!) replies "All 2" -> confirms ONLY
-    # the 2 cards from the original question, leaving Card 3 safely in the queue.
-    cli_inst4 = ReWordAssistant(backend, chat_id="cli-4", owner=_OWNER)
+    # Instance 4 (fresh ReWordAssistant with same chat_id="cli-1") replies
+    # "All 2" -> confirms ONLY the 2 cards, leaving Card 3 safely in the queue.
+    cli_inst4 = ReWordAssistant(backend, chat_id="cli-1", owner=_OWNER)
     confirm_two = cli_inst4.handle_message(
         "\u0412\u0441\u0435 2",
         operation_id="op-cli-all2",
@@ -3014,4 +3027,170 @@ def test_p0_6_cross_cli_disambiguation_persists_across_fresh_instances() -> None
     assert [c.study_form for c in parse_cards(backend.read_csv())] == [
         "to double-check"
     ]
-    assert backend.load_pending_disambiguation() == ()
+    assert backend.load_pending_disambiguation(chat_scope=scope_cli1) == ()
+
+
+def test_p0_3_per_chat_disambiguation_scopes_never_overwrite_each_other() -> None:
+    backend = InMemoryDriveBackend()
+    chat1 = ReWordAssistant(backend, chat_id="chat-1", owner=_OWNER)
+    chat2 = ReWordAssistant(backend, chat_id="chat-2", owner=_OWNER)
+    chat1.setup(now=_NOW)
+
+    # 1. Chat 1 adds cards 1 & 2, then writes "Импортировал" -> scope_1=(exp1, exp2).
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p03-1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p03-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exp1_id, exp2_id = (exp.export_id for exp in backend.load_state().exports[:2])
+
+    ask1 = chat1.handle_message("Импортировал", now=_NOW + timedelta(minutes=2))
+    assert ask1.wrote_state is False
+    assert ask1.needs_clarification is True
+    scope1 = _chat_scope("chat-1")
+    scope2 = _chat_scope("chat-2")
+    assert backend.load_pending_disambiguation(chat_scope=scope1) == (exp1_id, exp2_id)
+
+    # 2. Chat 2 adds card 3 (exp3) AND writes "Импортировал" -> saves scope_2 WITHOUT
+    #    overwriting scope_1!
+    chat2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-p03-3",
+        now=_NOW + timedelta(minutes=3),
+    )
+    exp3_id = backend.load_state().exports[2].export_id
+    ask2 = chat2.handle_message("Импортировал", now=_NOW + timedelta(minutes=4))
+    assert ask2.wrote_state is False
+    assert ask2.needs_clarification is True
+    assert backend.load_pending_disambiguation(chat_scope=scope2) == (
+        exp1_id,
+        exp2_id,
+        exp3_id,
+    )
+    assert backend.load_pending_disambiguation(chat_scope=scope1) == (exp1_id, exp2_id)
+
+    # 3. Chat 1 (in a fresh CLI process with chat_id="chat-1") replies "Последнюю":
+    #    reads scope_1=(exp1, exp2) != current (exp1, exp2, exp3) -> STALE DETECTED!
+    out = io.StringIO()
+    err = io.StringIO()
+    assert (
+        run_cli(
+            ["--chat-id", "chat-1", "--json", "command", "Последнюю"],
+            backend=backend,
+            stdout=out,
+            stderr=err,
+        )
+        == 0
+    )
+    assert not err.getvalue()
+    stale_data = expect_object(parse_json(out.getvalue()))
+    assert stale_data["wrote_state"] is False
+    assert stale_data["needs_clarification"] is True
+    assert stale_data["queue_size"] == _THREE
+    assert len(chat1.get_queue()) == _THREE
+
+    # 4. Chat 1 confirms "All 2" -> clears scope_1 ONLY, leaving scope_2 intact!
+    conf2 = chat1.handle_message(
+        "\u0412\u0441\u0435 2",
+        operation_id="op-p03-conf2",
+        now=_NOW + timedelta(minutes=5),
+    )
+    assert conf2.wrote_state is True
+    assert conf2.queue_size == 1
+    assert [c.current_version.payload.study_form for c in chat1.get_queue()] == [
+        "to double-check"
+    ]
+    assert backend.load_pending_disambiguation(chat_scope=scope1) == ()
+    assert backend.load_pending_disambiguation(chat_scope=scope2) == (
+        exp1_id,
+        exp2_id,
+        exp3_id,
+    )
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expect_clarification"),
+    [
+        ("Я не уверен, что импортировал", True),
+        ("Импортировал 1/2", True),
+        ("Я импортировал только to wrap up", True),
+        ("Кажется, я импортировал", True),
+        ("Если я импортировал", True),
+        ("Импортировал всё, но не уверен", True),
+        ("Я ещё не импортировал", False),
+        ("Я импортировал не всё", True),
+        ("Я импортировал?", False),
+        ("Импортировал 0 из 1", False),
+        ("Импортировал только одну из двух", True),
+        ("Переведи «Я импортировал файл»", False),
+        ("Сохранил ссылку на exp-1", False),
+    ],
+)
+def test_p0_4_strict_allowlist_parser_never_confirms_ambiguous_or_partial_phrases(
+    phrase: str, *, expect_clarification: bool
+) -> None:
+    # Verify on BOTH a 1-card queue and a 2-card queue.
+    backend1, asst1 = _new_assistant(chat_id="p04-single")
+    asst1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p04s-1",
+        now=_NOW,
+    )
+    resp1 = asst1.handle_message(phrase, now=_NOW + timedelta(minutes=1))
+    assert resp1.wrote_state is False, phrase
+    assert resp1.needs_clarification is expect_clarification, phrase
+    assert len(asst1.get_queue()) == 1, phrase
+    assert len(parse_cards(backend1.read_csv())) == 1, phrase
+
+    backend2, asst2 = _new_assistant(chat_id="p04-multi")
+    asst2.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p04m-1",
+        now=_NOW,
+    )
+    asst2.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-p04m-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    resp2 = asst2.handle_message(phrase, now=_NOW + timedelta(minutes=2))
+    assert resp2.wrote_state is False, phrase
+    assert resp2.needs_clarification is expect_clarification, phrase
+    assert len(asst2.get_queue()) == _TWO, phrase
+    assert len(parse_cards(backend2.read_csv())) == _TWO, phrase
+
+
+@pytest.mark.parametrize(
+    "valid_phrase",
+    [
+        "Импортировал",
+        "Я импортировал",
+        "Я уже импортировал",
+        "Импортировал всё",
+        "Импортировал всю очередь",
+        "Импортировал файл",
+        "Импортировал CSV",
+        "Импортировал карточки",
+    ],
+)
+def test_p0_4_strict_allowlist_confirms_explicit_unambiguous_forms(
+    valid_phrase: str,
+) -> None:
+    backend, asst = _new_assistant(chat_id="p04-allow")
+    asst.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-p04ok-1",
+        now=_NOW,
+    )
+    resp = asst.handle_message(
+        valid_phrase, operation_id="op-p04ok-conf", now=_NOW + timedelta(minutes=1)
+    )
+    assert resp.wrote_state is True, valid_phrase
+    assert resp.queue_size == 0, valid_phrase
+    assert asst.get_queue() == (), valid_phrase
+    assert not backend.read_csv(), valid_phrase

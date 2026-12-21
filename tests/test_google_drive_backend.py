@@ -1,3 +1,4 @@
+import hashlib
 import io
 import threading
 import urllib.parse
@@ -84,6 +85,9 @@ _EXPECTED_LEGACY_MIGRATED_CARDS = 3
 _EXPECTED_LEGACY_FINAL_CARDS = 4
 _EXPECTED_LEGACY_FINAL_REVISION = 4
 _SETTINGS_LOG_START_COL = 4
+_COMMIT_LOG_COL_COUNT = 6
+_COMMIT_LOG_MIN_ROW_LEN = 10
+_COMMIT_LOG_PAYLOAD_COL = 9
 _EXPECTED_CSV_FIELD_COUNT = 7
 _FOLDER_MIME = "application/vnd.google-apps.folder"
 _SPREADSHEET_MIME = "application/vnd.google-apps.spreadsheet"
@@ -188,6 +192,7 @@ class FakeGoogleTransport:
         self.corrupt_next_csv_download = False
         self.before_append_hook: Callable[[HttpRequest], None] | None = None
         self.before_batch_update_hook: Callable[[HttpRequest], None] | None = None
+        self.before_read_commit_log_hook: Callable[[HttpRequest], None] | None = None
         self._seq = 0
 
     def next_id(self, prefix: str) -> str:
@@ -210,17 +215,29 @@ class FakeGoogleTransport:
             self.files[fid] = rec
             return rec
 
+    def _run_transport_hooks(
+        self, request: HttpRequest, parsed: urllib.parse.SplitResult
+    ) -> None:
+        if parsed.netloc != "sheets.googleapis.com":
+            return
+        if request.method == "POST":
+            if parsed.path.endswith(":append") and self.before_append_hook is not None:
+                self.before_append_hook(request)
+            elif (
+                parsed.path.endswith("/values:batchUpdate")
+                and self.before_batch_update_hook is not None
+            ):
+                self.before_batch_update_hook(request)
+        elif (
+            request.method == "GET"
+            and self.before_read_commit_log_hook is not None
+            and urllib.parse.unquote(parsed.path).endswith("/values/Settings!E:J")
+        ):
+            self.before_read_commit_log_hook(request)
+
     def send(self, request: HttpRequest) -> HttpResponse:
         parsed = urllib.parse.urlsplit(request.url)
-        if parsed.netloc == "sheets.googleapis.com" and request.method == "POST":
-            if parsed.path.endswith(":append"):
-                append_hook = self.before_append_hook
-                if append_hook is not None:
-                    append_hook(request)
-            elif parsed.path.endswith("/values:batchUpdate"):
-                batch_hook = self.before_batch_update_hook
-                if batch_hook is not None:
-                    batch_hook(request)
+        self._run_transport_hooks(request, parsed)
 
         with self._lock:
             self.requests.append(request)
@@ -1720,19 +1737,50 @@ def test_pending_disambiguation_persists_across_processes_and_concurrent_commits
     )
 
 
+def _find_commit_log_row_indices(
+    db_file: _FakeDriveFile, *, target_rev: int, base_rev: int | None = None
+) -> list[int]:
+    indices: list[int] = []
+    for idx, row in enumerate(db_file.sheets["Settings"]):
+        if len(row) < _COMMIT_LOG_MIN_ROW_LEN or not row[_SETTINGS_LOG_START_COL]:
+            continue
+        row_base = int(row[_SETTINGS_LOG_START_COL])
+        row_target = int(row[_SETTINGS_LOG_START_COL + 1])
+        if row_target == target_rev and (base_rev is None or row_base == base_rev):
+            indices.append(idx)
+    return indices
+
+
+def _extract_commit_log_payload(db_file: _FakeDriveFile, *, target_rev: int) -> str:
+    indices = _find_commit_log_row_indices(db_file, target_rev=target_rev)
+    assert indices
+    chunks: dict[int, str] = {}
+    for idx in indices:
+        row = db_file.sheets["Settings"][idx]
+        chunk_idx = int(row[_SETTINGS_LOG_START_COL + 3])
+        chunks[chunk_idx] = row[_COMMIT_LOG_PAYLOAD_COL]
+    return "".join(chunks[i] for i in range(len(chunks)))
+
+
 def _setup_legacy_aa7b6db_db(
-    transport: FakeGoogleTransport, card1: QueueCard, card2: QueueCard
-) -> None:
+    transport: FakeGoogleTransport,
+    card1: QueueCard,
+    card2: QueueCard,
+    *,
+    exports: tuple[ExportRecord, ...] = (),
+) -> _FakeDriveFile:
     seed_backend = GoogleDriveSheetsBackend(transport)
     setup = seed_backend.setup_workspace(owner=_OWNER, now=_NOW)
     seed_backend.commit_state(replace(seed_backend.load_state(), cards=(card1,)))
-    seed_backend.commit_state(replace(seed_backend.load_state(), cards=(card1, card2)))
+    seed_backend.commit_state(
+        replace(seed_backend.load_state(), cards=(card1, card2), exports=exports)
+    )
     seed_backend.rebuild_csv()
 
     # Convert spreadsheet into exact aa7b6db legacy state:
     # Settings!A:C has state_revision="2" & state_snapshot_json; Settings!E:J is empty.
     db_file = transport.files[setup.settings.database_id]
-    serialized_rev2 = db_file.sheets["Settings"][2][9]
+    serialized_rev2 = _extract_commit_log_payload(db_file, target_rev=2)
     for row in db_file.sheets["Settings"]:
         del row[_SETTINGS_LOG_START_COL:]
     settings_rows = db_file.sheets["Settings"]
@@ -1740,6 +1788,7 @@ def _setup_legacy_aa7b6db_db(
     settings_rows.append(["state_snapshot_json", serialized_rev2, _NOW.isoformat()])
     while not any(cell for cell in settings_rows[-1]):
         settings_rows.pop()
+    return db_file
 
 
 def test_p0_1_seamless_migration_from_aa7b6db_legacy_database() -> None:
@@ -1772,8 +1821,13 @@ def test_p0_1_seamless_migration_from_aa7b6db_legacy_database() -> None:
     )
     appended_rows = expect_array(appended_payload["values"], context="values")
     assert len(appended_rows) == _EXPECTED_CONCURRENT_CARDS
-    assert expect_array(appended_rows[0], context="seed_row")[:2] == ["-1", "2"]
-    assert expect_array(appended_rows[1], context="commit_row")[:2] == ["2", "3"]
+    assert {
+        (
+            expect_str(expect_array(r, context="row")[0], context="base_rev"),
+            expect_str(expect_array(r, context="row")[1], context="target_rev"),
+        )
+        for r in appended_rows
+    } == {("-1", "2"), ("2", "3")}
 
     reloaded3 = migrator.load_state()
     assert len(reloaded3.cards) == _EXPECTED_LEGACY_MIGRATED_CARDS
@@ -1800,6 +1854,116 @@ def test_p0_1_seamless_migration_from_aa7b6db_legacy_database() -> None:
     }
 
 
+def _make_legacy_export(export_id: str, *cards: QueueCard) -> ExportRecord:
+    return ExportRecord(
+        export_id=export_id,
+        created_at=_NOW,
+        items=tuple(
+            ExportItem(
+                card_id=card.card_id,
+                version_id=card.current_version.version_id,
+                version_number=card.current_version.version_number,
+                study_form=card.current_version.payload.study_form,
+                translation_ru=card.current_version.payload.translation_ru,
+                payload=card.current_version.payload,
+            )
+            for card in cards
+        ),
+        confirmed_version_ids=frozenset(),
+        csv_sha256=f"sha-{export_id}",
+    )
+
+
+def _assert_legacy_db_migrated_and_readable(
+    transport: FakeGoogleTransport, db_file: _FakeDriveFile, expected_card_ids: set[str]
+) -> GoogleDriveSheetsBackend:
+    assert _find_commit_log_row_indices(db_file, target_rev=2, base_rev=-1)
+    fresh = GoogleDriveSheetsBackend(transport)
+    reloaded = fresh.connect_existing(owner=_OWNER)
+    assert reloaded is not None
+    assert {c.card_id for c in reloaded.cards} == expected_card_ids
+    return fresh
+
+
+def test_p0_1_legacy_migration_before_settings_write_rebuild_and_pending() -> None:
+    card1 = _make_rich_card()
+    card2 = _make_second_card()
+    exp1 = _make_legacy_export("exp-legacy-1", card1)
+    exp2 = _make_legacy_export("exp-legacy-2", card2)
+    expected_ids = {card1.card_id, card2.card_id}
+
+    # 1. First command: rebuild_csv()
+    t_rebuild = FakeGoogleTransport()
+    db_rebuild = _setup_legacy_aa7b6db_db(t_rebuild, card1, card2)
+    b_rebuild = GoogleDriveSheetsBackend(t_rebuild)
+    assert b_rebuild.connect_existing(owner=_OWNER) is not None
+    b_rebuild.rebuild_csv()
+    _assert_legacy_db_migrated_and_readable(t_rebuild, db_rebuild, expected_ids)
+
+    # 2. First command: save_pending_disambiguation()
+    t_pending = FakeGoogleTransport()
+    db_pending = _setup_legacy_aa7b6db_db(t_pending, card1, card2, exports=(exp1, exp2))
+    b_pending = GoogleDriveSheetsBackend(t_pending)
+    assert b_pending.connect_existing(owner=_OWNER) is not None
+    b_pending.save_pending_disambiguation((exp1.export_id, exp2.export_id))
+    fresh_pending = _assert_legacy_db_migrated_and_readable(
+        t_pending, db_pending, expected_ids
+    )
+    assert fresh_pending.load_pending_disambiguation() == (
+        exp1.export_id,
+        exp2.export_id,
+    )
+
+    # 3. First command: setup_workspace() reusing a legacy DB
+    t_setup = FakeGoogleTransport()
+    db_setup = _setup_legacy_aa7b6db_db(t_setup, card1, card2)
+    GoogleDriveSheetsBackend(t_setup).setup_workspace(owner=_OWNER, now=_NOW)
+    _assert_legacy_db_migrated_and_readable(t_setup, db_setup, expected_ids)
+
+
+def _run_legacy_import_message(
+    card1: QueueCard, card2: QueueCard, exports: tuple[ExportRecord, ...], message: str
+) -> tuple[FakeGoogleTransport, GoogleDriveSheetsBackend, _FakeDriveFile, bool]:
+    transport = FakeGoogleTransport()
+    db_file = _setup_legacy_aa7b6db_db(transport, card1, card2, exports=exports)
+    backend = GoogleDriveSheetsBackend(transport)
+    assert backend.connect_existing(owner=_OWNER) is not None
+    assistant = ReWordAssistant(backend, chat_id="chatgpt-ios", owner=_OWNER)
+    resp = assistant.handle_message(message, now=_NOW)
+    return transport, backend, db_file, resp.wrote_state
+
+
+def test_p0_1_legacy_migration_before_settings_write_import_commands() -> None:
+    card1 = _make_rich_card()
+    card2 = _make_second_card()
+    exp1 = _make_legacy_export("exp-legacy-1", card1)
+    exp2 = _make_legacy_export("exp-legacy-2", card1, card2)
+    expected_ids = {card1.card_id, card2.card_id}
+    ios_scope = hashlib.sha256(b"chatgpt-ios").hexdigest()[:16]
+
+    # 1. handle_message("Импортировал") with disambiguation (2 exports)
+    t_ambig, b_ambig, db_ambig, wrote_ambig = _run_legacy_import_message(
+        card1, card2, (exp1, exp2), "Импортировал"
+    )
+    assert wrote_ambig is False
+    assert b_ambig.load_pending_disambiguation(chat_scope=ios_scope) == (
+        exp1.export_id,
+        exp2.export_id,
+    )
+    _assert_legacy_db_migrated_and_readable(t_ambig, db_ambig, expected_ids)
+
+    # 2. Unambiguous "Импортировал" & "Я ещё не импортировал" on legacy DB
+    for exports, phrase, expected_wrote in (
+        ((exp2,), "Импортировал", True),
+        ((exp2,), "Я ещё не импортировал", False),
+    ):
+        transport, _, db_id, wrote = _run_legacy_import_message(
+            card1, card2, exports, phrase
+        )
+        assert wrote is expected_wrote
+        _assert_legacy_db_migrated_and_readable(transport, db_id, expected_ids)
+
+
 def test_p0_2_commit_log_gap_or_truncation_raises_corrupted_without_zeroing_csv() -> (
     None
 ):
@@ -1816,8 +1980,15 @@ def test_p0_2_commit_log_gap_or_truncation_raises_corrupted_without_zeroing_csv(
 
     db_file = transport.files[setup.settings.database_id]
     # Delete rev 1 from 0->1->2 commit log (leaving gap 0 -> 2).
-    saved_rev1_tail = list(db_file.sheets["Settings"][1][4:])
-    db_file.sheets["Settings"][1][4:] = [""] * 6
+    rev1_rows = _find_commit_log_row_indices(db_file, target_rev=1)
+    assert len(rev1_rows) == 1
+    rev1_idx = rev1_rows[0]
+    saved_rev1_tail = list(
+        db_file.sheets["Settings"][rev1_idx][_SETTINGS_LOG_START_COL:]
+    )
+    db_file.sheets["Settings"][rev1_idx][_SETTINGS_LOG_START_COL:] = [
+        ""
+    ] * _COMMIT_LOG_COL_COUNT
 
     with pytest.raises(DatabaseRecoveryRequiredError):
         backend.load_state()
@@ -1829,8 +2000,13 @@ def test_p0_2_commit_log_gap_or_truncation_raises_corrupted_without_zeroing_csv(
     )
 
     # Restore rev 1, then truncate tail rev 2 while Settings!A:C says state_revision=2.
-    db_file.sheets["Settings"][1][4:] = saved_rev1_tail
-    db_file.sheets["Settings"][2][4:] = [""] * 6
+    db_file.sheets["Settings"][rev1_idx][_SETTINGS_LOG_START_COL:] = saved_rev1_tail
+    rev2_rows = _find_commit_log_row_indices(db_file, target_rev=2)
+    assert len(rev2_rows) == 1
+    rev2_idx = rev2_rows[0]
+    db_file.sheets["Settings"][rev2_idx][_SETTINGS_LOG_START_COL:] = [
+        ""
+    ] * _COMMIT_LOG_COL_COUNT
 
     with pytest.raises(DatabaseRecoveryRequiredError):
         backend.load_state()
@@ -1949,9 +2125,13 @@ def test_p1_1_restore_repairs_corrupted_commit_log_tail_atomically() -> None:
     writer.commit_state(replace(writer.load_state(), cards=(card1,)))
     writer.commit_state(replace(writer.load_state(), cards=(card1, card2)))
 
-    # Corrupt the last row of Settings!E:J (rev 2).
+    # Corrupt the rev 2 row of Settings!E:J semantically.
     db_file = transport.files[setup.settings.database_id]
-    db_file.sheets["Settings"][2][9] = "{corrupted-tail-json"
+    rev2_indices = _find_commit_log_row_indices(db_file, target_rev=2)
+    assert len(rev2_indices) == 1
+    db_file.sheets["Settings"][rev2_indices[0]][_COMMIT_LOG_PAYLOAD_COL] = (
+        "{corrupted-tail-json"
+    )
 
     fresh = GoogleDriveSheetsBackend(transport)
     with pytest.raises(DatabaseRecoveryRequiredError):
@@ -2031,3 +2211,191 @@ def test_p1_2_batch_update_failure_after_append_auto_heals_sheets_on_retry() -> 
     assert any(
         len(row) > exp_col and row[exp_col] for row in db_file.sheets["Exports"][1:]
     )
+
+
+def test_p0_2_moved_or_reowned_spreadsheet_blocks_pending_disambiguation_writes() -> (
+    None
+):
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+    assistant = ReWordAssistant(backend, chat_id="chatgpt-ios", owner=_OWNER)
+    assert assistant.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-moved-1",
+        now=_NOW,
+    ).response.wrote_state
+
+    db_file = transport.files[setup.settings.database_id]
+    sheets_before = {k: [list(r) for r in v] for k, v in db_file.sheets.items()}
+
+    # Move spreadsheet outside ReWord folder -> zero writes to Sheets/Drive!
+    db_file.parents = ["external-folder"]
+    req_idx = len(transport.requests)
+    with pytest.raises(ResourceIntegrityError):
+        backend.save_pending_disambiguation(("exp-1",))
+    with pytest.raises(ResourceIntegrityError):
+        backend.save_pending_disambiguation(())
+    with pytest.raises(ResourceIntegrityError):
+        backend.load_pending_disambiguation()
+    with pytest.raises(ResourceIntegrityError):
+        assistant.handle_message("Я ещё не импортировал", now=_NOW)
+
+    write_reqs = [
+        req
+        for req in transport.requests[req_idx:]
+        if req.method in {"POST", "PATCH", "PUT", "DELETE"}
+    ]
+    assert not write_reqs
+    assert db_file.sheets == sheets_before
+
+    # Owner change also blocks pending disambiguation reads/writes.
+    db_file.parents = [setup.settings.folder_id]
+    db_file.owner = "stranger@example.com"
+    req_idx2 = len(transport.requests)
+    with pytest.raises(ResourceIntegrityError):
+        backend.save_pending_disambiguation(("exp-1",))
+    with pytest.raises(ResourceIntegrityError):
+        backend.load_pending_disambiguation()
+    assert not [
+        req
+        for req in transport.requests[req_idx2:]
+        if req.method in {"POST", "PATCH", "PUT", "DELETE"}
+    ]
+
+
+def test_p0_3_pending_disambiguation_isolated_by_chat_scope_in_sheets() -> None:
+    transport = FakeGoogleTransport()
+    backend1 = GoogleDriveSheetsBackend(transport)
+    setup = backend1.setup_workspace(owner=_OWNER, now=_NOW)
+
+    backend1.save_pending_disambiguation(("exp-1", "exp-2"), chat_scope="scope-1")
+    backend1.save_pending_disambiguation(("exp-3",), chat_scope="scope-2")
+
+    # Concurrent card commit from another backend instance must preserve all scopes.
+    backend2 = GoogleDriveSheetsBackend(transport)
+    connected2 = backend2.connect_existing(owner=_OWNER)
+    assert connected2 is not None
+    card1 = _make_rich_card()
+    backend2.commit_state(replace(connected2, cards=(card1,)))
+
+    reader = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    assert reader.load_pending_disambiguation(chat_scope="scope-1") == (
+        "exp-1",
+        "exp-2",
+    )
+    assert reader.load_pending_disambiguation(chat_scope="scope-2") == ("exp-3",)
+    assert reader.load_pending_disambiguation(chat_scope="scope-other") == ()
+
+    # Clearing scope-1 leaves scope-2 untouched.
+    reader.save_pending_disambiguation((), chat_scope="scope-1")
+    assert reader.load_pending_disambiguation(chat_scope="scope-1") == ()
+    assert reader.load_pending_disambiguation(chat_scope="scope-2") == ("exp-3",)
+
+    # Legacy pending_disambiguation_export_ids key works when chat_scope == "".
+    db_file = transport.files[setup.settings.database_id]
+    for row in db_file.sheets["Settings"]:
+        if row and row[0] == "pending_disambiguation_by_scope":
+            row[0] = "pending_disambiguation_export_ids"
+            row[1] = "exp-legacy-a|exp-legacy-b"
+    assert reader.load_pending_disambiguation(chat_scope="") == (
+        "exp-legacy-a",
+        "exp-legacy-b",
+    )
+    assert reader.load_pending_disambiguation(chat_scope="scope-2") == ()
+
+
+def test_p1_1_concurrent_write_between_settings_and_log_read() -> None:
+    transport = FakeGoogleTransport()
+    reader = GoogleDriveSheetsBackend(transport)
+    setup = reader.setup_workspace(owner=_OWNER, now=_NOW)
+    writer = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    card1 = _make_rich_card()
+
+    hook_fired = False
+    hook_lock = threading.Lock()
+
+    def _concurrent_commit_before_log(_request: HttpRequest) -> None:
+        nonlocal hook_fired
+        with hook_lock:
+            if hook_fired:
+                return
+            hook_fired = True
+        writer_state = writer.load_state()
+        writer.commit_state(replace(writer_state, cards=(card1,)))
+
+    transport.before_read_commit_log_hook = _concurrent_commit_before_log
+    try:
+        loaded = reader.load_state()
+    finally:
+        transport.before_read_commit_log_hook = None
+
+    assert hook_fired is True
+    assert loaded.revision == 1
+    assert {c.card_id for c in loaded.cards} == {card1.card_id}
+
+
+def test_p1_2_restore_deleted_csv_recovers_after_failed_cleanup() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    card1 = _make_rich_card()
+    backend.commit_state(replace(backend.load_state(), cards=(card1,)))
+    old_link = backend.rebuild_csv()
+
+    # Delete ReWord.csv permanently.
+    transport.files.pop(setup.settings.csv_file_id)
+
+    # First attempt: drive_upload_multipart succeeds, then commit_state fails AND
+    # Drive stays offline so best-effort cleanup (drive_patch_metadata) ALSO fails!
+    def _drop_network_on_append(_request: HttpRequest) -> None:
+        transport.raise_os_error = True
+        msg = "Simulated network outage during commit_state after CSV upload"
+        raise OSError(msg)
+
+    transport.before_append_hook = _drop_network_on_append
+    with pytest.raises(DriveUnavailableError):
+        backend.restore_deleted_csv(confirmed=True)
+    transport.before_append_hook = None
+    transport.raise_os_error = False
+
+    # Confirm an untrashed empty orphaned ReWord.csv is sitting in ReWord/.
+    orphan_csvs = [
+        f
+        for f in transport.files.values()
+        if not f.trashed
+        and f.name == "ReWord.csv"
+        and setup.settings.folder_id in f.parents
+    ]
+    assert len(orphan_csvs) == 1
+    assert orphan_csvs[0].content == b""
+
+    # Retry adopts the empty orphan, returns new permanent link, rebuilds CSV.
+    new_link, changed = backend.restore_deleted_csv(confirmed=True)
+    assert changed is True
+    assert new_link != old_link
+    assert (
+        new_link
+        == f"https://drive.google.com/uc?export=download&id={orphan_csvs[0].file_id}"
+    )
+    assert backend.get_verified_csv_link() == new_link
+    assert parse_cards(backend.read_csv(), strict_quoting=True) == (
+        card1.current_version.payload,
+    )
+
+    # Genuine non-empty impostor ReWord.csv still raises ResourceIntegrityError!
+    current_csv_id = backend.load_state().settings.csv_file_id
+    transport.files.pop(current_csv_id)
+    impostor = _FakeDriveFile(
+        file_id="impostor-nonempty-csv",
+        name="ReWord.csv",
+        mime_type=_CSV_MIME,
+        owner=_OWNER,
+        parents=[setup.settings.folder_id],
+        content=b"DO_NOT_OVERWRITE",
+    )
+    transport.files[impostor.file_id] = impostor
+    with pytest.raises(ResourceIntegrityError):
+        backend.restore_deleted_csv(confirmed=True)
+    assert impostor.content == b"DO_NOT_OVERWRITE"

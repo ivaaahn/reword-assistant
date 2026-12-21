@@ -295,9 +295,13 @@ class DriveBackend(Protocol):
 
     def load_state(self) -> WorkspaceState: ...
 
-    def load_pending_disambiguation(self) -> tuple[str, ...]: ...
+    def load_pending_disambiguation(
+        self, *, chat_scope: str = ""
+    ) -> tuple[str, ...]: ...
 
-    def save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None: ...
+    def save_pending_disambiguation(
+        self, export_ids: tuple[str, ...], *, chat_scope: str = ""
+    ) -> None: ...
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]: ...
 
@@ -734,7 +738,7 @@ class _InMemoryStorageBase:
         self._state: WorkspaceState | None = None
         self._version_history: list[WorkspaceState] = []
         self._pending_delayed_csv: tuple[str, int] | None = None
-        self._pending_disambiguation_export_ids: tuple[str, ...] = ()
+        self._pending_disambiguation_by_scope: dict[str, tuple[str, ...]] = {}
         self._id_counter = 0
 
     def set_before_commit_hook(
@@ -1178,15 +1182,23 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
             self.verify_resource_guards()
             return self._require_state()
 
-    def load_pending_disambiguation(self) -> tuple[str, ...]:
+    def load_pending_disambiguation(self, *, chat_scope: str = "") -> tuple[str, ...]:
         with self._lock:
-            return self._pending_disambiguation_export_ids
+            if self._state is not None:
+                self.verify_resource_guards()
+            return self._pending_disambiguation_by_scope.get(chat_scope, ())
 
-    def save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None:
+    def save_pending_disambiguation(
+        self, export_ids: tuple[str, ...], *, chat_scope: str = ""
+    ) -> None:
         with self._lock:
-            self._pending_disambiguation_export_ids = tuple(
-                item for item in export_ids if item
-            )
+            if self._state is not None:
+                self.verify_resource_guards()
+            cleaned = tuple(item for item in export_ids if item)
+            if cleaned:
+                self._pending_disambiguation_by_scope[chat_scope] = cleaned
+            else:
+                self._pending_disambiguation_by_scope.pop(chat_scope, None)
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]:
         with self._lock:

@@ -911,3 +911,28 @@ def test_in_memory_pending_disambiguation_round_trip() -> None:
 
     backend.save_pending_disambiguation(())
     assert backend.load_pending_disambiguation() == ()
+
+
+def test_in_memory_pending_disambiguation_isolated_by_chat_scope_and_guarded() -> None:
+    backend = InMemoryDriveBackend()
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    backend.save_pending_disambiguation(("exp-a1", "exp-a2"), chat_scope="scope-a")
+    backend.save_pending_disambiguation(("exp-b1",), chat_scope="scope-b")
+
+    assert backend.load_pending_disambiguation(chat_scope="scope-a") == (
+        "exp-a1",
+        "exp-a2",
+    )
+    assert backend.load_pending_disambiguation(chat_scope="scope-b") == ("exp-b1",)
+    assert backend.load_pending_disambiguation(chat_scope="scope-c") == ()
+
+    backend.save_pending_disambiguation((), chat_scope="scope-a")
+    assert backend.load_pending_disambiguation(chat_scope="scope-a") == ()
+    assert backend.load_pending_disambiguation(chat_scope="scope-b") == ("exp-b1",)
+
+    backend.move_resource_outside_workspace(setup.settings.database_id)
+    with pytest.raises(ResourceIntegrityError):
+        backend.save_pending_disambiguation(("exp-b2",), chat_scope="scope-b")
+    with pytest.raises(ResourceIntegrityError):
+        backend.load_pending_disambiguation(chat_scope="scope-b")

@@ -95,6 +95,8 @@ _STATE_CHUNK_LIMIT = 45_000
 _MIN_SETTINGS_ROW_LEN = 2
 _COMMIT_LOG_COLS = 6
 _COMMIT_LOG_RANGE = "Settings!E:J"
+_PENDING_DISAMBIGUATION_BY_SCOPE_KEY = "pending_disambiguation_by_scope"
+_LEGACY_PENDING_DISAMBIGUATION_KEY = "pending_disambiguation_export_ids"
 _ALLOWED_CLIENT_CLASSES: frozenset[str] = frozenset({
     "chatgpt-ios",
     "chatgpt-web",
@@ -1219,7 +1221,10 @@ def _parse_materialized_revision(settings_map: Mapping[str, str]) -> int | None:
 
 
 def _merge_live_settings_fields(
-    base: WorkspaceSettings, settings_map: Mapping[str, str]
+    base: WorkspaceSettings,
+    settings_map: Mapping[str, str],
+    *,
+    apply_sync_fields: bool = True,
 ) -> WorkspaceSettings:
     live_folder_id = settings_map.get("workspace_folder_id", "")
     if live_folder_id and live_folder_id != base.folder_id:
@@ -1230,6 +1235,8 @@ def _merge_live_settings_fields(
     live_csv_id = settings_map.get("csv_file_id", "")
     if live_csv_id and live_csv_id != base.csv_file_id:
         raise ResourceIntegrityError.id_swapped(_CSV_NAME)
+    if not apply_sync_fields:
+        return base
     try:
         csv_sync_state = (
             CsvSyncState(settings_map["csv_sync_state"])
@@ -1240,6 +1247,39 @@ def _merge_live_settings_fields(
         raise DatabaseRecoveryRequiredError.corrupted() from exc
     csv_hash = settings_map.get("csv_hash", base.last_synced_queue_hash)
     return replace(base, csv_sync_state=csv_sync_state, last_synced_queue_hash=csv_hash)
+
+
+def _parse_pending_scope_entries(raw_json: str) -> dict[str, list[str]]:
+    obj = expect_object(
+        parse_json(raw_json), context=_PENDING_DISAMBIGUATION_BY_SCOPE_KEY
+    )
+    parsed: dict[str, list[str]] = {}
+    for scope, raw_ids in obj.items():
+        arr = expect_array(raw_ids, context="pending_export_ids")
+        cleaned = [
+            val for item in arr if (val := expect_str(item, context="export_id"))
+        ]
+        if cleaned:
+            parsed[scope] = cleaned
+    return parsed
+
+
+def _parse_pending_disambiguation_by_scope(
+    settings_map: Mapping[str, str],
+) -> dict[str, list[str]]:
+    raw_json = settings_map.get(_PENDING_DISAMBIGUATION_BY_SCOPE_KEY, "")
+    if raw_json:
+        try:
+            return _parse_pending_scope_entries(raw_json)
+        except JsonSyntaxError as exc:
+            raise DatabaseRecoveryRequiredError.corrupted() from exc
+
+    legacy_raw = settings_map.get(_LEGACY_PENDING_DISAMBIGUATION_KEY, "")
+    if legacy_raw:
+        legacy_cleaned = [part for part in legacy_raw.split("|") if part]
+        if legacy_cleaned:
+            return {"": legacy_cleaned}
+    return {}
 
 
 class _GoogleApiClient:
@@ -1582,19 +1622,41 @@ class _GoogleApiClient:
         spreadsheet_id: str,
         base_settings_rows: Sequence[dict[str, str]],
         *,
-        pending_disambiguation: tuple[str, ...] | None,
+        pending_update: tuple[str, tuple[str, ...]] | None,
     ) -> list[dict[str, str]]:
         existing = self.sheets_read_settings(spreadsheet_id)
-        if pending_disambiguation is None:
-            pending_value = existing.get("pending_disambiguation_export_ids", "")
-        else:
-            pending_value = "|".join(item for item in pending_disambiguation if item)
         rows = list(base_settings_rows)
-        if pending_value:
-            updated_at = rows[0]["updated_at"] if rows else ""
+        updated_at = rows[0]["updated_at"] if rows else ""
+        if pending_update is None:
+            by_scope_raw = existing.get(_PENDING_DISAMBIGUATION_BY_SCOPE_KEY, "")
+            if by_scope_raw:
+                rows.append({
+                    "setting_key": _PENDING_DISAMBIGUATION_BY_SCOPE_KEY,
+                    "setting_value": by_scope_raw,
+                    "updated_at": updated_at,
+                })
+            elif legacy_raw := existing.get(_LEGACY_PENDING_DISAMBIGUATION_KEY, ""):
+                rows.append({
+                    "setting_key": _LEGACY_PENDING_DISAMBIGUATION_KEY,
+                    "setting_value": legacy_raw,
+                    "updated_at": updated_at,
+                })
+            return rows
+
+        chat_scope, export_ids = pending_update
+        pending_map = _parse_pending_disambiguation_by_scope(existing)
+        cleaned = [item for item in export_ids if item]
+        if cleaned:
+            pending_map[chat_scope] = cleaned
+        else:
+            pending_map.pop(chat_scope, None)
+        if pending_map:
+            encoded = json_dumps(
+                pending_map, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+            )
             rows.append({
-                "setting_key": "pending_disambiguation_export_ids",
-                "setting_value": pending_value,
+                "setting_key": _PENDING_DISAMBIGUATION_BY_SCOPE_KEY,
+                "setting_value": encoded,
                 "updated_at": updated_at,
             })
         return rows
@@ -1608,7 +1670,7 @@ class _GoogleApiClient:
     ) -> tuple[list[dict[str, object]], dict[str, int]]:
         sheet_rows = build_sheet_rows(state)
         sheet_rows["Settings"] = self._settings_rows_with_pending(
-            spreadsheet_id, sheet_rows["Settings"], pending_disambiguation=None
+            spreadsheet_id, sheet_rows["Settings"], pending_update=None
         )
         merged_prev = self._merged_prev_counts(spreadsheet_id, previous_row_counts)
         value_ranges: list[dict[str, object]] = []
@@ -1682,14 +1744,12 @@ class _GoogleApiClient:
         spreadsheet_id: str,
         state: WorkspaceState,
         *,
-        pending_disambiguation: tuple[str, ...] | None = None,
+        pending_update: tuple[str, tuple[str, ...]] | None = None,
     ) -> None:
         encoded_id = urllib.parse.quote(spreadsheet_id, safe="")
         sheet_rows = build_sheet_rows(state)
         settings_rows = self._settings_rows_with_pending(
-            spreadsheet_id,
-            sheet_rows["Settings"],
-            pending_disambiguation=pending_disambiguation,
+            spreadsheet_id, sheet_rows["Settings"], pending_update=pending_update
         )
         merged_prev = self._merged_prev_counts(spreadsheet_id, None)
         vr, actual_rows = self._build_sheet_value_range(
@@ -1801,60 +1861,66 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
             raise ResourceIntegrityError.moved_outside_workspace(name)
         return meta
 
+    def _verify_non_csv_guards_unlocked(
+        self, settings: WorkspaceSettings
+    ) -> tuple[dict[str, list[_DriveFileMeta]], _DriveFileMeta | None]:
+        self._check_root_folder_id_swap(settings.folder_id)
+        folder = self._api.drive_get_meta(
+            settings.folder_id,
+            allow_not_found=True,
+            resource_label=_WORKSPACE_FOLDER_NAME,
+        )
+        if folder is None or folder.trashed:
+            raise DatabaseRecoveryRequiredError.missing()
+        if folder.owner != settings.folder_owner:
+            raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
+        if self._root_parents is not None and folder.parents != self._root_parents:
+            raise ResourceIntegrityError.moved_outside_workspace(_WORKSPACE_FOLDER_NAME)
+
+        if self.faults.database_corrupted:
+            raise DatabaseRecoveryRequiredError.corrupted()
+
+        children = self._api.drive_list(
+            f"'{settings.folder_id}' in parents and trashed = false"
+        )
+        by_name: dict[str, list[_DriveFileMeta]] = {}
+        for child in children:
+            by_name.setdefault(child.name, []).append(child)
+
+        self._verify_child_meta(
+            resource_id=settings.database_id,
+            name=_DATABASE_NAME,
+            settings=settings,
+            children_by_name=by_name,
+            allow_missing=False,
+        )
+        self._verify_child_meta(
+            resource_id=settings.backup_folder_id,
+            name=_BACKUP_FOLDER_NAME,
+            settings=settings,
+            children_by_name=by_name,
+            allow_missing=True,
+        )
+        self._verify_child_meta(
+            resource_id=settings.archive_folder_id,
+            name=_ARCHIVE_FOLDER_NAME,
+            settings=settings,
+            children_by_name=by_name,
+            allow_missing=True,
+        )
+        csv_meta = self._api.drive_get_meta(
+            settings.csv_file_id, allow_not_found=True, resource_label=_CSV_NAME
+        )
+        return by_name, csv_meta
+
     def verify_resource_guards(self) -> None:
         with self._lock:
             self._require_available()
             settings = self._require_settings()
-
-            self._check_root_folder_id_swap(settings.folder_id)
-            folder = self._api.drive_get_meta(
-                settings.folder_id,
-                allow_not_found=True,
-                resource_label=_WORKSPACE_FOLDER_NAME,
-            )
-            if folder is None or folder.trashed:
-                raise DatabaseRecoveryRequiredError.missing()
-            if folder.owner != settings.folder_owner:
-                raise ResourceIntegrityError.owner_changed(_WORKSPACE_FOLDER_NAME)
-            if self._root_parents is not None and folder.parents != self._root_parents:
-                raise ResourceIntegrityError.moved_outside_workspace(
-                    _WORKSPACE_FOLDER_NAME
-                )
-
-            if self.faults.database_corrupted:
-                raise DatabaseRecoveryRequiredError.corrupted()
-
-            children = self._api.drive_list(
-                f"'{settings.folder_id}' in parents and trashed = false"
-            )
-            by_name: dict[str, list[_DriveFileMeta]] = {}
-            for child in children:
-                by_name.setdefault(child.name, []).append(child)
-
-            self._verify_child_meta(
-                resource_id=settings.database_id,
-                name=_DATABASE_NAME,
-                settings=settings,
-                children_by_name=by_name,
-                allow_missing=False,
-            )
+            by_name, _ = self._verify_non_csv_guards_unlocked(settings)
             self._verify_child_meta(
                 resource_id=settings.csv_file_id,
                 name=_CSV_NAME,
-                settings=settings,
-                children_by_name=by_name,
-                allow_missing=True,
-            )
-            self._verify_child_meta(
-                resource_id=settings.backup_folder_id,
-                name=_BACKUP_FOLDER_NAME,
-                settings=settings,
-                children_by_name=by_name,
-                allow_missing=True,
-            )
-            self._verify_child_meta(
-                resource_id=settings.archive_folder_id,
-                name=_ARCHIVE_FOLDER_NAME,
                 settings=settings,
                 children_by_name=by_name,
                 allow_missing=True,
@@ -1911,8 +1977,11 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
     def _read_remote_log_and_settings(
         self, spreadsheet_id: str
     ) -> tuple[_CommitLogResult | None, dict[str, str]]:
-        log = self._api.sheets_read_commit_log(spreadsheet_id)
+        # Always read Settings!A:C before Settings!E:J: every writer appends
+        # E:J prior to materializing A:C, so log.latest_rev >= mat_rev holds
+        # under all concurrent interleavings unless E:J was genuinely truncated.
         settings_map = self._api.sheets_read_settings(spreadsheet_id)
+        log = self._api.sheets_read_commit_log(spreadsheet_id)
         if log.versions:
             if (
                 "workspace_folder_id" not in settings_map
@@ -1924,7 +1993,12 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
                 raise DatabaseRecoveryRequiredError.corrupted()
             tip = log.versions[-1]
             merged = replace(
-                tip, settings=_merge_live_settings_fields(tip.settings, settings_map)
+                tip,
+                settings=_merge_live_settings_fields(
+                    tip.settings,
+                    settings_map,
+                    apply_sync_fields=(mat_rev is None or mat_rev == log.latest_rev),
+                ),
             )
             versions = (*log.versions[:-1], merged)
             self._api.record_row_counts(spreadsheet_id, _max_row_counts(versions))
@@ -2136,6 +2210,24 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
                 previous_row_counts=_max_row_counts(log.versions),
             )
 
+    def _ensure_commit_log_migrated_unlocked(
+        self, spreadsheet_id: str
+    ) -> _CommitLogResult:
+        log, _ = self._read_remote_log_and_settings(spreadsheet_id)
+        if log is None or not log.versions:
+            raise DatabaseRecoveryRequiredError.corrupted()
+        if not log.had_rows:
+            legacy = log.versions[-1]
+            seed_id = f"seed-{uuid4().hex[:12]}"
+            self._api.sheets_append_commits(
+                spreadsheet_id, [(-1, legacy.revision, seed_id, legacy)]
+            )
+            migrated = self._api.sheets_read_commit_log(spreadsheet_id)
+            if not migrated.versions or not migrated.had_rows:
+                raise DatabaseRecoveryRequiredError.corrupted()
+            return migrated
+        return log
+
     def _load_state_unlocked(self, *, heal: bool = False) -> WorkspaceState:
         settings = self._require_settings()
         log, settings_map = self._read_remote_log_and_settings(settings.database_id)
@@ -2150,6 +2242,7 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
     def _persist_settings_in_place(
         self, new_settings: WorkspaceSettings
     ) -> WorkspaceState:
+        self._ensure_commit_log_migrated_unlocked(new_settings.database_id)
         current = self._load_state_unlocked(heal=True)
         updated = replace(current, settings=new_settings)
         self._api.sheets_write_settings_rows(new_settings.database_id, updated)
@@ -2400,6 +2493,7 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
         self, *, db_id: str, settings: WorkspaceSettings, db_created: bool
     ) -> WorkspaceState:
         if not db_created:
+            self._ensure_commit_log_migrated_unlocked(db_id)
             log, settings_map = self._read_remote_log_and_settings(db_id)
             if log is None or not log.versions:
                 raise DatabaseRecoveryRequiredError.corrupted()
@@ -2451,28 +2545,36 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
             self.verify_resource_guards()
             return self._load_state_unlocked(heal=True)
 
-    def load_pending_disambiguation(self) -> tuple[str, ...]:
+    def load_pending_disambiguation(self, *, chat_scope: str = "") -> tuple[str, ...]:
         with self._lock:
             if self._settings is None:
                 return ()
-            self._require_available()
+            self.verify_resource_guards()
             settings_map = self._api.sheets_read_settings(self._settings.database_id)
-            raw = settings_map.get("pending_disambiguation_export_ids", "")
-            if not raw:
-                return ()
-            return tuple(part for part in raw.split("|") if part)
+            if settings_map.get(_PENDING_DISAMBIGUATION_BY_SCOPE_KEY, ""):
+                pending_map = _parse_pending_disambiguation_by_scope(settings_map)
+                return tuple(pending_map.get(chat_scope, ()))
+            if not chat_scope:
+                raw = settings_map.get(_LEGACY_PENDING_DISAMBIGUATION_KEY, "")
+                if not raw:
+                    return ()
+                return tuple(part for part in raw.split("|") if part)
+            return ()
 
-    def save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None:
+    def save_pending_disambiguation(
+        self, export_ids: tuple[str, ...], *, chat_scope: str = ""
+    ) -> None:
         with self._lock:
             cleaned = tuple(item for item in export_ids if item)
             if self._settings is None:
                 if not cleaned:
                     return
                 raise DatabaseRecoveryRequiredError.uninitialized()
-            self._require_available()
+            self.verify_resource_guards()
+            self._ensure_commit_log_migrated_unlocked(self._settings.database_id)
             state = self._load_state_unlocked(heal=True)
             self._api.sheets_write_settings_rows(
-                state.settings.database_id, state, pending_disambiguation=cleaned
+                state.settings.database_id, state, pending_update=(chat_scope, cleaned)
             )
 
     def _discover_uninitialized_db_id(self) -> str | None:
@@ -2601,6 +2703,9 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
     def write_csv(self, csv_text: str, *, queue_revision: int) -> str:
         with self._lock:
             self.verify_resource_guards()
+            self._ensure_commit_log_migrated_unlocked(
+                self._require_settings().database_id
+            )
             state = self._load_state_unlocked(heal=True)
             csv_meta = self._api.drive_get_meta(
                 state.settings.csv_file_id,
@@ -2685,41 +2790,86 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
                 _serialize_queue(state), queue_revision=state.revision
             )
 
+    def _resolve_orphan_empty_csv(
+        self,
+        settings: WorkspaceSettings,
+        by_name: Mapping[str, Sequence[_DriveFileMeta]],
+    ) -> _DriveFileMeta | None:
+        siblings = by_name.get(_CSV_NAME, ())
+        if not siblings:
+            return None
+        if len(siblings) > 1:
+            raise ResourceIntegrityError.id_swapped(_CSV_NAME)
+        candidate = siblings[0]
+        if candidate.mime_type != _CSV_MIME:
+            raise ResourceIntegrityError.id_swapped(_CSV_NAME)
+        if candidate.owner != settings.folder_owner:
+            raise ResourceIntegrityError.owner_changed(_CSV_NAME)
+        content = self._api.drive_download_media(
+            candidate.file_id, resource_label=_CSV_NAME
+        )
+        if content:
+            raise ResourceIntegrityError.id_swapped(_CSV_NAME)
+        return candidate
+
+    def _adopt_or_upload_csv_and_commit(
+        self, state: WorkspaceState, orphan_csv: _DriveFileMeta | None
+    ) -> None:
+        uploaded_new = orphan_csv is None
+        target_csv = (
+            orphan_csv
+            if orphan_csv is not None
+            else self._api.drive_upload_multipart(
+                name=_CSV_NAME,
+                mime_type=_CSV_MIME,
+                parent_id=state.settings.folder_id,
+                content=b"",
+            )
+        )
+        new_settings = replace(
+            state.settings,
+            csv_file_id=target_csv.file_id,
+            csv_link=_make_csv_link(target_csv.file_id),
+        )
+        previous_settings = self._settings
+        self._settings = new_settings
+        try:
+            self.commit_state(
+                replace(state, settings=new_settings), expected_revision=state.revision
+            )
+        except Exception:
+            self._settings = previous_settings
+            if uploaded_new:
+                with contextlib.suppress(WorkspaceError):
+                    self._api.drive_patch_metadata(
+                        target_csv.file_id, {"trashed": True}, resource_label=_CSV_NAME
+                    )
+            raise
+
     def restore_deleted_csv(self, *, confirmed: bool) -> tuple[str, bool]:
         with self._lock:
             self._require_available()
             if not confirmed:
                 raise DestructiveConfirmationRequiredError.csv_restore()
 
-            state = self.load_state()
-            csv_meta = self._api.drive_get_meta(
-                state.settings.csv_file_id,
-                allow_not_found=True,
-                resource_label=_CSV_NAME,
-            )
+            settings = self._require_settings()
+            by_name, csv_meta = self._verify_non_csv_guards_unlocked(settings)
+            orphan_csv: _DriveFileMeta | None = None
+            if csv_meta is None:
+                orphan_csv = self._resolve_orphan_empty_csv(settings, by_name)
+            else:
+                self._verify_child_meta(
+                    resource_id=settings.csv_file_id,
+                    name=_CSV_NAME,
+                    settings=settings,
+                    children_by_name=by_name,
+                    allow_missing=True,
+                )
+
+            state = self._load_state_unlocked(heal=True)
             link_changed = False
             if csv_meta is None:
-                created = self._api.drive_upload_multipart(
-                    name=_CSV_NAME,
-                    mime_type=_CSV_MIME,
-                    parent_id=state.settings.folder_id,
-                    content=b"",
-                )
-                new_settings = replace(
-                    state.settings,
-                    csv_file_id=created.file_id,
-                    csv_link=_make_csv_link(created.file_id),
-                )
-                previous_settings = self._settings
-                self._settings = new_settings
-                try:
-                    self.commit_state(
-                        replace(state, settings=new_settings),
-                        expected_revision=state.revision,
-                    )
-                except Exception:
-                    self._settings = previous_settings
-                    raise
+                self._adopt_or_upload_csv_and_commit(state, orphan_csv)
                 link_changed = True
             elif csv_meta.trashed:
                 self._api.drive_patch_metadata(
@@ -2745,8 +2895,8 @@ class GoogleDriveSheetsBackend:  # ruff: ignore[too-many-public-methods]
         self, database_id: str
     ) -> tuple[dict[str, int] | None, int, bool, int, int]:
         try:
-            raw_values = self._api.sheets_read_commit_log_raw(database_id)
             settings_map = self._api.sheets_read_settings(database_id)
+            raw_values = self._api.sheets_read_commit_log_raw(database_id)
         except WorkspaceError:
             return None, -1, False, 0, -1
 

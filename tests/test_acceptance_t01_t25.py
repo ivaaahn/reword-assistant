@@ -2197,7 +2197,8 @@ def test_t10_t11_nl_import_safety_inspection_partial_words_and_cross_chat() -> N
     assert partial_word.needs_clarification is True
     assert len(chat1.get_queue()) == _TWO
 
-    # Disambiguation followed by cross-chat 3rd card -> "Последнюю" cannot close 3rd.
+    # Disambiguation followed by cross-chat 3rd card + Chat 2 disambiguation ->
+    # Chat 1's "Последнюю" detects staleness and cannot close 3rd.
     ask = chat1.handle_message("Импортировал", now=_NOW + timedelta(minutes=4))
     assert ask.needs_clarification is True
     chat2.handle_message(
@@ -2205,10 +2206,24 @@ def test_t10_t11_nl_import_safety_inspection_partial_words_and_cross_chat() -> N
         operation_id="t-nl-3",
         now=_NOW + timedelta(minutes=5),
     )
+    ask_chat2 = chat2.handle_message("Импортировал", now=_NOW + timedelta(minutes=5))
+    assert ask_chat2.needs_clarification is True
     stale = chat1.handle_message("Последнюю", now=_NOW + timedelta(minutes=6))
     assert stale.wrote_state is False
     assert stale.needs_clarification is True
     assert len(chat1.get_queue()) == _THREE
+
+    # Unrecognized / partial-fraction phrases leave all 3 cards untouched.
+    for ambiguous in (
+        "Я не уверен, что импортировал",
+        "Импортировал 1/2",
+        "Я импортировал только to wrap up",
+        "Кажется, я импортировал",
+    ):
+        ambig_resp = chat1.handle_message(ambiguous, now=_NOW + timedelta(minutes=6))
+        assert ambig_resp.wrote_state is False, ambiguous
+        assert ambig_resp.needs_clarification is True, ambiguous
+        assert len(chat1.get_queue()) == _THREE, ambiguous
 
     # Explicit export_id + "кроме" confirms only the non-skipped card in exp2.
     conf_except = chat1.handle_message(
