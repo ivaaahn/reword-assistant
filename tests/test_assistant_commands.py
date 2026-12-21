@@ -3194,3 +3194,126 @@ def test_p0_4_strict_allowlist_confirms_explicit_unambiguous_forms(
     assert resp.queue_size == 0, valid_phrase
     assert asst.get_queue() == (), valid_phrase
     assert not backend.read_csv(), valid_phrase
+
+
+def test_p0_3_confirm_with_skips_keeps_exclusions_across_disambiguation_reply() -> None:
+    backend, asst = _new_assistant(chat_id="skip-disambig")
+    asst.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-skd-1",
+        now=_NOW,
+    )
+    asst.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-skd-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    ask = asst.handle_message(
+        "Импортировал всё, кроме to wrap up", now=_NOW + timedelta(minutes=2)
+    )
+    assert ask.wrote_state is False
+    assert ask.needs_clarification is True
+    assert len(asst.get_queue()) == _TWO
+
+    # Even in a fresh CLI process for the same chat, "Последнюю" MUST preserve
+    # "кроме to wrap up" and leave "to wrap up" in queue & CSV!
+    out = io.StringIO()
+    err = io.StringIO()
+    assert (
+        run_cli(
+            ["--chat-id", "skip-disambig", "--json", "command", "Последнюю"],
+            backend=backend,
+            stdout=out,
+            stderr=err,
+        )
+        == 0
+    )
+    assert not err.getvalue()
+    data = expect_object(parse_json(out.getvalue()))
+    assert data["wrote_state"] is True
+    assert data["queue_size"] == 1
+    assert [c.current_version.payload.study_form for c in asst.get_queue()] == [
+        "to wrap up"
+    ]
+    assert [c.study_form for c in parse_cards(backend.read_csv())] == ["to wrap up"]
+
+
+def test_p0_4_repeating_confirm_first_never_confirms_next_export() -> None:
+    # Case A: 2-export queue -> repeating "Импортировал первую" MUST NOT confirm exp2.
+    backend2, asst2 = _new_assistant(chat_id="repeat-first-2")
+    asst2.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-rf2-1",
+        now=_NOW,
+    )
+    asst2.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-rf2-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    first_confirm = asst2.handle_message(
+        "Импортировал первую", now=_NOW + timedelta(minutes=2)
+    )
+    assert first_confirm.wrote_state is True
+    assert first_confirm.queue_size == 1
+    assert [c.current_version.payload.study_form for c in asst2.get_queue()] == [
+        "to wrap up"
+    ]
+
+    for repeated in ("Импортировал первую", "Импортировал предыдущую 1"):
+        rep = asst2.handle_message(repeated, now=_NOW + timedelta(minutes=3))
+        assert rep.wrote_state is False, repeated
+        assert rep.needs_clarification is True, repeated
+        assert [c.current_version.payload.study_form for c in asst2.get_queue()] == [
+            "to wrap up"
+        ]
+        assert [c.study_form for c in parse_cards(backend2.read_csv())] == [
+            "to wrap up"
+        ]
+
+    # Case B: 3-export queue -> repeating "Импортировал первую" MUST NOT confirm exp2!
+    backend3, asst3 = _new_assistant(chat_id="repeat-first-3")
+    for idx, expr in enumerate(("to follow up on", "to wrap up", "to double-check")):
+        asst3.add_expression(
+            CardDraftRequest(raw_expression=expr),
+            operation_id=f"op-rf3-{idx}",
+            now=_NOW + timedelta(minutes=idx),
+        )
+    conf3_1 = asst3.handle_message(
+        "Импортировал первую", now=_NOW + timedelta(minutes=4)
+    )
+    assert conf3_1.wrote_state is True
+    assert conf3_1.queue_size == _TWO
+
+    for minute_offset in (5, 6):
+        rep3 = asst3.handle_message(
+            "Импортировал первую", now=_NOW + timedelta(minutes=minute_offset)
+        )
+        assert rep3.wrote_state is False
+        assert rep3.needs_clarification is True
+        assert len(asst3.get_queue()) == _TWO
+        assert len(parse_cards(backend3.read_csv())) == _TWO
+
+    # Case C: Fresh Session 2 batch after emptying queue works normally!
+    asst2.handle_message("Импортировал", now=_NOW + timedelta(minutes=10))
+    assert asst2.get_queue() == ()
+    asst2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-rf2-s2-1",
+        now=_NOW + timedelta(minutes=11),
+    )
+    asst2.add_expression(
+        CardDraftRequest(raw_expression="to call off"),
+        operation_id="op-rf2-s2-2",
+        now=_NOW + timedelta(minutes=12),
+    )
+    s2_first = asst2.handle_message(
+        "Импортировал первую", now=_NOW + timedelta(minutes=13)
+    )
+    assert s2_first.wrote_state is True
+    assert s2_first.queue_size == 1
+    assert [c.current_version.payload.study_form for c in asst2.get_queue()] == [
+        "to call off"
+    ]

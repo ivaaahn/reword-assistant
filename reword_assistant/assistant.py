@@ -95,6 +95,7 @@ from reword_assistant.storage import (
     DriveResource,
     DriveUnavailableError,
     OptimisticLockError,
+    PendingDisambiguation,
     WorkspaceError,
     WorkspaceSetupResult,
     WorkspaceState,
@@ -380,6 +381,7 @@ class _ImportIntent:
     unknown_skip_count: int | None = None
     inspect_export_id: str | None = None
     has_missing_skips: bool = False
+    from_disambiguation_reply: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1283,6 +1285,7 @@ def _parse_import_intent(
             return _ImportIntent(
                 kind=_ImportIntentKind.CONFIRM_TARGET,
                 target_text=_match_group_str(ctx_match, "target").strip(),
+                from_disambiguation_reply=True,
             )
 
     return _ImportIntent(kind=_ImportIntentKind.NONE)
@@ -1354,6 +1357,73 @@ def _match_version_disambiguation_export(
         )
     ]
     return ver_matches[-1] if len(ver_matches) == 1 else None
+
+
+def _export_has_any_confirmed(exp: ExportRecord) -> bool:
+    if exp.confirmed_version_ids:
+        return True
+    return any(
+        exp.status_for_version(item.version_id) is ExportItemStatus.CONFIRMED
+        for item in exp.items
+    )
+
+
+def _confirm_happened_after_export_created(
+    state: WorkspaceState, confirmed_export_id: str, target_export: ExportRecord
+) -> bool:
+    confirm_idx: int | None = None
+    for idx, entry in enumerate(state.history):
+        if (
+            entry.action is HistoryAction.CONFIRM_IMPORT
+            and confirmed_export_id in entry.summary
+        ):
+            confirm_idx = idx
+    if confirm_idx is None:
+        return False
+    target_forms = {item.study_form.lower() for item in target_export.items}
+    for idx, entry in enumerate(state.history):
+        if idx >= confirm_idx:
+            break
+        if entry.action is HistoryAction.ADD:
+            summary_lower = entry.summary.lower()
+            if any(form in summary_lower for form in target_forms):
+                return True
+    return False
+
+
+def _has_confirmed_export_relative_to_distinct(
+    state: WorkspaceState,
+    distinct: Sequence[ExportRecord],
+    *,
+    direction: Literal["earlier", "later"],
+) -> bool:
+    if not distinct:
+        return False
+    distinct_ids = {exp.export_id for exp in distinct}
+    distinct_card_ids = {item.card_id for exp in distinct for item in exp.items}
+    first_id = distinct[0].export_id
+    last_id = distinct[-1].export_id
+    first_idx = next(
+        (i for i, e in enumerate(state.exports) if e.export_id == first_id),
+        len(state.exports),
+    )
+    last_idx = next(
+        (i for i, e in enumerate(state.exports) if e.export_id == last_id), -1
+    )
+    candidates = (
+        state.exports[:first_idx]
+        if direction == "earlier"
+        else state.exports[last_idx + 1 :]
+    )
+    for exp in candidates:
+        if exp.export_id in distinct_ids or not _export_has_any_confirmed(exp):
+            continue
+        exp_card_ids = {item.card_id for item in exp.items}
+        if exp_card_ids & distinct_card_ids or _confirm_happened_after_export_created(
+            state, exp.export_id, distinct[0]
+        ):
+            return True
+    return False
 
 
 def _match_disambiguation_export(
@@ -2297,16 +2367,25 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             csv_link=link,
         )
 
-    def _load_pending_disambiguation(self) -> tuple[str, ...]:
+    def _load_pending_disambiguation_context(self) -> PendingDisambiguation:
         try:
-            return self.backend.load_pending_disambiguation(chat_scope=self._chat_scope)
+            return self.backend.load_pending_disambiguation_context(
+                chat_scope=self._chat_scope
+            )
         except DatabaseRecoveryRequiredError:
-            return ()
+            return PendingDisambiguation()
 
-    def _save_pending_disambiguation(self, export_ids: tuple[str, ...]) -> None:
+    def _load_pending_disambiguation(self) -> tuple[str, ...]:
+        return self._load_pending_disambiguation_context().export_ids
+
+    def _save_pending_disambiguation(
+        self, export_ids: tuple[str, ...], *, skipped_expressions: tuple[str, ...] = ()
+    ) -> None:
         try:
             self.backend.save_pending_disambiguation(
-                export_ids, chat_scope=self._chat_scope
+                export_ids,
+                chat_scope=self._chat_scope,
+                skipped_expressions=skipped_expressions,
             )
         except DatabaseRecoveryRequiredError:
             return
@@ -2372,12 +2451,16 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         distinct: Sequence[ExportRecord],
         cards_by_id: dict[str, QueueCard],
         reason_prefix: str,
+        skipped_expressions: tuple[str, ...] = (),
     ) -> AssistantResponse:
         q_size = _queue_size(state)
         verified_link = self.backend.get_verified_csv_link()
         if len(distinct) > 1:
             _, options_msg = _build_disambiguation_options(distinct, cards_by_id)
-            self._save_pending_disambiguation(tuple(exp.export_id for exp in distinct))
+            self._save_pending_disambiguation(
+                tuple(exp.export_id for exp in distinct),
+                skipped_expressions=skipped_expressions,
+            )
             return AssistantResponse(
                 message=f"{reason_prefix} {options_msg}".strip(),
                 wrote_state=False,
@@ -2457,18 +2540,90 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             csv_link=self.backend.get_verified_csv_link(),
         )
 
-    def _match_disambiguation_considering_staleness(
+    def _guard_relative_choice_repeat(
         self,
         *,
         state: WorkspaceState,
         distinct: Sequence[ExportRecord],
         cards_by_id: dict[str, QueueCard],
         choice: tuple[str, int | None],
+        pending_ctx: PendingDisambiguation,
+    ) -> AssistantResponse | None:
+        kind = choice[0]
+        presented = pending_ctx.export_ids
+        preserved_skips = pending_ctx.skipped_expressions
+        if kind == "earlier":
+            if len(distinct) <= 1:
+                reason = (
+                    "Предыдущая выгрузка уже была подтверждена ранее."
+                    if _has_confirmed_export_relative_to_distinct(
+                        state, distinct, direction="earlier"
+                    )
+                    else "Нет предыдущей выгрузки для выбора."
+                )
+                return self._refresh_stale_disambiguation_response(
+                    state=state,
+                    distinct=distinct,
+                    cards_by_id=cards_by_id,
+                    reason_prefix=reason,
+                    skipped_expressions=preserved_skips,
+                )
+            if not presented and _has_confirmed_export_relative_to_distinct(
+                state, distinct, direction="earlier"
+            ):
+                return self._refresh_stale_disambiguation_response(
+                    state=state,
+                    distinct=distinct,
+                    cards_by_id=cards_by_id,
+                    reason_prefix=(
+                        "Предыдущая выгрузка уже была подтверждена ранее — "
+                        "повтор не применяется к следующей выгрузке автоматически."
+                    ),
+                    skipped_expressions=preserved_skips,
+                )
+        if (
+            kind == "latest"
+            and len(distinct) == 1
+            and not presented
+            and _has_confirmed_export_relative_to_distinct(
+                state, distinct, direction="later"
+            )
+        ):
+            return self._refresh_stale_disambiguation_response(
+                state=state,
+                distinct=distinct,
+                cards_by_id=cards_by_id,
+                reason_prefix="Последняя выгрузка уже была подтверждена ранее.",
+                skipped_expressions=preserved_skips,
+            )
+        return None
+
+    def _match_disambiguation_considering_staleness(  # ruff: ignore[too-many-parameters]
+        self,
+        *,
+        state: WorkspaceState,
+        distinct: Sequence[ExportRecord],
+        cards_by_id: dict[str, QueueCard],
+        choice: tuple[str, int | None],
+        preserved_skips: tuple[str, ...],
+        from_disambiguation_reply: bool = False,
     ) -> tuple[ExportRecord | None, AssistantResponse | None]:
         presented = self._load_pending_disambiguation()
         current_ids = tuple(exp.export_id for exp in distinct)
         is_stale = bool(presented) and set(current_ids) != set(presented)
         if not is_stale:
+            active_presented = presented if from_disambiguation_reply else ()
+            repeat_guard = self._guard_relative_choice_repeat(
+                state=state,
+                distinct=distinct,
+                cards_by_id=cards_by_id,
+                choice=choice,
+                pending_ctx=PendingDisambiguation(
+                    export_ids=active_presented, skipped_expressions=preserved_skips
+                ),
+            )
+            if repeat_guard is not None:
+                return None, repeat_guard
             return _match_disambiguation_export(distinct, cards_by_id, choice), None
 
         if choice[1] is None:
@@ -2480,6 +2635,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                     "После предыдущего вопроса появились новые карточки или "
                     "выгрузки, поэтому относительный ответ устарел."
                 ),
+                skipped_expressions=preserved_skips,
             )
         presented_set = set(presented)
         presented_distinct = [exp for exp in distinct if exp.export_id in presented_set]
@@ -2490,6 +2646,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 distinct=distinct,
                 cards_by_id=cards_by_id,
                 reason_prefix="После предыдущего вопроса состав очереди изменился.",
+                skipped_expressions=preserved_skips,
             )
         return matched, None
 
@@ -2500,27 +2657,38 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         effective_skips: Sequence[str],
         now: datetime,
         operation_id: str | None,
+        from_disambiguation_reply: bool = False,
     ) -> AssistantResponse | None:
         choice = _parse_disambiguation_choice(target_text, allow_contextual=True)
         if choice is None:
             return None
         state = self.backend.load_state()
         distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
+        preserved_skips = tuple(effective_skips)
 
         matched, stale_resp = self._match_disambiguation_considering_staleness(
-            state=state, distinct=distinct, cards_by_id=cards_by_id, choice=choice
+            state=state,
+            distinct=distinct,
+            cards_by_id=cards_by_id,
+            choice=choice,
+            preserved_skips=preserved_skips,
+            from_disambiguation_reply=from_disambiguation_reply,
         )
         if stale_resp is not None:
             return stale_resp
         if matched is not None:
             return self.confirm_import(
                 export_id=matched.export_id,
-                skipped_expressions=effective_skips,
+                skipped_expressions=preserved_skips,
                 operation_id=operation_id,
                 now=now,
             ).response
         return self._refresh_stale_disambiguation_response(
-            state=state, distinct=distinct, cards_by_id=cards_by_id, reason_prefix=""
+            state=state,
+            distinct=distinct,
+            cards_by_id=cards_by_id,
+            reason_prefix="",
+            skipped_expressions=preserved_skips,
         )
 
     def _handle_import_negation(self) -> AssistantResponse:
@@ -2613,12 +2781,19 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         skipped_expressions: Sequence[str],
         now: datetime,
         operation_id: str | None,
+        from_disambiguation_reply: bool = False,
     ) -> AssistantResponse:
+        effective_skips: tuple[str, ...] = tuple(skipped_expressions)
+        if not effective_skips:
+            pending_ctx = self._load_pending_disambiguation_context()
+            if pending_ctx.skipped_expressions:
+                effective_skips = pending_ctx.skipped_expressions
+
         id_resp = self._resolve_explicit_export_id_reply(
             target_text,
             now=now,
             operation_id=operation_id,
-            skipped_expressions=skipped_expressions,
+            skipped_expressions=effective_skips,
             error_on_missing=True,
         )
         if id_resp is not None:
@@ -2626,9 +2801,10 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
 
         choice_resp = self._confirm_disambiguation_choice(
             target_text,
-            effective_skips=skipped_expressions,
+            effective_skips=effective_skips,
             now=now,
             operation_id=operation_id,
+            from_disambiguation_reply=from_disambiguation_reply,
         )
         if choice_resp is not None:
             return choice_resp
@@ -2668,6 +2844,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 skipped_expressions=(),
                 now=now,
                 operation_id=operation_id,
+                from_disambiguation_reply=intent.from_disambiguation_reply,
             ),
             _ImportIntentKind.CONFIRM_WITH_SKIPS: lambda: (
                 self._missing_skips_clarification()
@@ -4136,7 +4313,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         result = self._run_with_optimistic_retry(_attempt)
         if result.response.needs_clarification and result.disambiguation_options:
             self._save_pending_disambiguation(
-                tuple(opt[0] for opt in result.disambiguation_options)
+                tuple(opt[0] for opt in result.disambiguation_options),
+                skipped_expressions=tuple(skipped_expressions),
             )
         elif result.response.wrote_state or not result.response.needs_clarification:
             self._clear_disambiguation_state()

@@ -1707,14 +1707,16 @@ def test_pending_disambiguation_persists_across_processes_and_concurrent_commits
     cards_before = [list(r) for r in db_file.sheets["Cards"]]
     exports_before = [list(r) for r in db_file.sheets["Exports"]]
     history_before = [list(r) for r in db_file.sheets["History"]]
-    log_before = [list(r[4:]) for r in db_file.sheets["Settings"] if any(r[4:])]
+    log_before = [list(r[4:10]) for r in db_file.sheets["Settings"] if any(r[4:10])]
     csv_before = transport.files[setup.settings.csv_file_id].content
 
     chat1.save_pending_disambiguation(("exp-1", "exp-2"))
     assert db_file.sheets["Cards"] == cards_before
     assert db_file.sheets["Exports"] == exports_before
     assert db_file.sheets["History"] == history_before
-    assert [list(r[4:]) for r in db_file.sheets["Settings"] if any(r[4:])] == log_before
+    assert [
+        list(r[4:10]) for r in db_file.sheets["Settings"] if any(r[4:10])
+    ] == log_before
     assert transport.files[setup.settings.csv_file_id].content == csv_before
     assert chat1.load_state().revision == 0
 
@@ -2292,17 +2294,19 @@ def test_p0_3_pending_disambiguation_isolated_by_chat_scope_in_sheets() -> None:
     assert reader.load_pending_disambiguation(chat_scope="scope-1") == ()
     assert reader.load_pending_disambiguation(chat_scope="scope-2") == ("exp-3",)
 
-    # Legacy pending_disambiguation_export_ids key works when chat_scope == "".
+    # Legacy pending_disambiguation_export_ids key works when chat_scope == "" and
+    # no Settings!L:N entry exists for chat_scope == "".
     db_file = transport.files[setup.settings.database_id]
-    for row in db_file.sheets["Settings"]:
-        if row and row[0] == "pending_disambiguation_by_scope":
-            row[0] = "pending_disambiguation_export_ids"
-            row[1] = "exp-legacy-a|exp-legacy-b"
+    db_file.sheets["Settings"].append([
+        "pending_disambiguation_export_ids",
+        "exp-legacy-a|exp-legacy-b",
+        _NOW.isoformat(),
+    ])
     assert reader.load_pending_disambiguation(chat_scope="") == (
         "exp-legacy-a",
         "exp-legacy-b",
     )
-    assert reader.load_pending_disambiguation(chat_scope="scope-2") == ()
+    assert reader.load_pending_disambiguation(chat_scope="scope-2") == ("exp-3",)
 
 
 def test_p1_1_concurrent_write_between_settings_and_log_read() -> None:
@@ -2360,42 +2364,263 @@ def test_p1_2_restore_deleted_csv_recovers_after_failed_cleanup() -> None:
     transport.before_append_hook = None
     transport.raise_os_error = False
 
-    # Confirm an untrashed empty orphaned ReWord.csv is sitting in ReWord/.
-    orphan_csvs = [
+    # First attempt leaves only a staged .tmp file, NEVER a colliding ReWord.csv.
+    colliding_csvs = [
         f
         for f in transport.files.values()
         if not f.trashed
         and f.name == "ReWord.csv"
         and setup.settings.folder_id in f.parents
     ]
-    assert len(orphan_csvs) == 1
-    assert orphan_csvs[0].content == b""
+    assert not colliding_csvs
 
-    # Retry adopts the empty orphan, returns new permanent link, rebuilds CSV.
+    # Retry succeeds, commits a new CSV, renames it to ReWord.csv, and rebuilds CSV.
     new_link, changed = backend.restore_deleted_csv(confirmed=True)
     assert changed is True
     assert new_link != old_link
-    assert (
-        new_link
-        == f"https://drive.google.com/uc?export=download&id={orphan_csvs[0].file_id}"
-    )
+    restored_id = backend.load_state().settings.csv_file_id
+    assert transport.files[restored_id].name == "ReWord.csv"
+    assert new_link == f"https://drive.google.com/uc?export=download&id={restored_id}"
     assert backend.get_verified_csv_link() == new_link
     assert parse_cards(backend.read_csv(), strict_quoting=True) == (
         card1.current_version.payload,
     )
 
-    # Genuine non-empty impostor ReWord.csv still raises ResourceIntegrityError!
-    current_csv_id = backend.load_state().settings.csv_file_id
-    transport.files.pop(current_csv_id)
-    impostor = _FakeDriveFile(
-        file_id="impostor-nonempty-csv",
-        name="ReWord.csv",
-        mime_type=_CSV_MIME,
-        owner=_OWNER,
-        parents=[setup.settings.folder_id],
-        content=b"DO_NOT_OVERWRITE",
-    )
-    transport.files[impostor.file_id] = impostor
-    with pytest.raises(ResourceIntegrityError):
+    # Both empty AND non-empty stranger ReWord.csv files MUST raise integrity error!
+    for impostor_id, impostor_body in (
+        ("impostor-empty-csv", b""),
+        ("impostor-nonempty-csv", b"DO_NOT_OVERWRITE"),
+    ):
+        current_csv_id = backend.load_state().settings.csv_file_id
+        transport.files.pop(current_csv_id)
+        impostor = _FakeDriveFile(
+            file_id=impostor_id,
+            name="ReWord.csv",
+            mime_type=_CSV_MIME,
+            owner=_OWNER,
+            parents=[setup.settings.folder_id],
+            content=impostor_body,
+        )
+        transport.files[impostor.file_id] = impostor
+        with pytest.raises(ResourceIntegrityError):
+            backend.restore_deleted_csv(confirmed=True)
+        assert impostor.content == impostor_body
+        transport.files.pop(impostor.file_id)
+        _, _ = backend.restore_deleted_csv(confirmed=True)
+
+
+def test_p0_1_csv_restore_post_append_failure_never_blocks_status_or_setup() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+    card1 = _make_rich_card()
+    backend.commit_state(replace(backend.load_state(), cards=(card1,)))
+    old_link = backend.rebuild_csv()
+
+    transport.files.pop(setup.settings.csv_file_id)
+
+    # Fail batchUpdate AFTER Settings!E:J already appended the new csv_file_id!
+    transport.raise_os_error_on_batch_update = True
+    with pytest.raises(DriveUnavailableError):
         backend.restore_deleted_csv(confirmed=True)
-    assert impostor.content == b"DO_NOT_OVERWRITE"
+    transport.raise_os_error_on_batch_update = False
+
+    # status, connect_existing, setup_workspace, and retry MUST all work cleanly!
+    fresh_reader = GoogleDriveSheetsBackend(transport)
+    connected = fresh_reader.connect_existing(owner=_OWNER)
+    assert connected is not None
+    assert connected.settings.csv_file_id != setup.settings.csv_file_id
+    committed_csv = transport.files[connected.settings.csv_file_id]
+    assert committed_csv.trashed is False
+
+    status_asst = ReWordAssistant(fresh_reader, chat_id="status-chat", owner=_OWNER)
+    _, status_resp = status_asst.status(now=_NOW)
+    assert status_resp.queue_size == 1
+
+    fresh_setup = GoogleDriveSheetsBackend(transport).setup_workspace(
+        owner=_OWNER, now=_NOW
+    )
+    assert fresh_setup.settings.csv_file_id == committed_csv.file_id
+    assert fresh_setup.settings.csv_link != old_link
+    assert transport.files[committed_csv.file_id].name == "ReWord.csv"
+    assert parse_cards(fresh_reader.read_csv(), strict_quoting=True) == (
+        card1.current_version.payload,
+    )
+
+
+def test_p0_2_concurrent_csv_restore_never_trashes_winner_file() -> None:
+    transport = FakeGoogleTransport()
+    backend1 = GoogleDriveSheetsBackend(transport)
+    setup = backend1.setup_workspace(owner=_OWNER, now=_NOW)
+    card1 = _make_rich_card()
+    backend1.commit_state(replace(backend1.load_state(), cards=(card1,)))
+    old_link = backend1.rebuild_csv()
+
+    backend2 = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    transport.files.pop(setup.settings.csv_file_id)
+
+    barrier = threading.Barrier(2)
+
+    def _sync_before_commit(_state: WorkspaceState) -> None:
+        barrier.wait(timeout=5)
+
+    backend1.set_before_commit_hook(_sync_before_commit)
+    backend2.set_before_commit_hook(_sync_before_commit)
+
+    results: list[tuple[str, bool]] = []
+    errors: list[Exception] = []
+    res_lock = threading.Lock()
+
+    def _run_restore(b: GoogleDriveSheetsBackend) -> None:
+        try:
+            res = b.restore_deleted_csv(confirmed=True)
+            with res_lock:
+                results.append(res)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
+            with res_lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=_run_restore, args=(b,)) for b in (backend1, backend2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert len(results) == _EXPECTED_CONCURRENT_CARDS
+    assert results[0][0] == results[1][0]
+    assert results[0][0] != old_link
+    assert results[0][1] is True
+    assert results[1][1] is True
+
+    winner_id = backend1.load_state().settings.csv_file_id
+    assert transport.files[winner_id].trashed is False
+    assert transport.files[winner_id].name == "ReWord.csv"
+    assert parse_cards(backend1.read_csv(), strict_quoting=True) == (
+        card1.current_version.payload,
+    )
+    active_csvs = [
+        f
+        for f in transport.files.values()
+        if not f.trashed
+        and f.mime_type == _CSV_MIME
+        and setup.settings.folder_id in f.parents
+    ]
+    assert [f.file_id for f in active_csvs] == [winner_id]
+
+
+def test_p0_5_concurrent_chat_disambiguation_saves_never_overwrite_each_other() -> None:
+    transport = FakeGoogleTransport()
+    setup = GoogleDriveSheetsBackend(transport).setup_workspace(owner=_OWNER, now=_NOW)
+
+    b1 = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    b2 = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    chat1 = ReWordAssistant(b1, chat_id="concurrent-chat-1", owner=_OWNER)
+    chat2 = ReWordAssistant(b2, chat_id="concurrent-chat-2", owner=_OWNER)
+
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-cdis-1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-cdis-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exp1_id, exp2_id = (exp.export_id for exp in b1.load_state().exports[:2])
+
+    barrier = threading.Barrier(2)
+
+    def _sync_append(request: HttpRequest) -> None:
+        if "Settings!L%3AN:append" in request.url:
+            barrier.wait(timeout=5)
+
+    transport.before_append_hook = _sync_append
+    errors: list[Exception] = []
+
+    def _save_scope(
+        b: GoogleDriveSheetsBackend, ids: tuple[str, ...], scope: str
+    ) -> None:
+        try:
+            b.save_pending_disambiguation(ids, chat_scope=scope)
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
+            errors.append(exc)
+
+    scope1 = hashlib.sha256(b"concurrent-chat-1").hexdigest()[:16]
+    scope2 = hashlib.sha256(b"concurrent-chat-2").hexdigest()[:16]
+
+    threads = [
+        threading.Thread(target=_save_scope, args=(b1, (exp1_id, exp2_id), scope1)),
+        threading.Thread(
+            target=_save_scope, args=(b2, (exp1_id, exp2_id, "exp-3"), scope2)
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    transport.before_append_hook = None
+
+    assert not errors
+    assert b1.load_pending_disambiguation(chat_scope=scope1) == (exp1_id, exp2_id)
+    assert b2.load_pending_disambiguation(chat_scope=scope2) == (
+        exp1_id,
+        exp2_id,
+        "exp-3",
+    )
+
+    # Chat 2 adds a 3rd card; Chat 1 replies "Последнюю" -> staleness MUST fire!
+    chat2.add_expression(
+        CardDraftRequest(raw_expression="to double-check"),
+        operation_id="op-cdis-3",
+        now=_NOW + timedelta(minutes=2),
+    )
+    stale = chat1.handle_message("Последнюю", now=_NOW + timedelta(minutes=3))
+    assert stale.wrote_state is False
+    assert stale.needs_clarification is True
+    assert len(chat1.get_queue()) == _EXPECTED_VERSION_HISTORY_COUNT
+
+
+def test_p0_3_confirm_with_skips_persists_across_sheets_disambiguation_reply() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    chat1 = ReWordAssistant(backend, chat_id="sheets-skip-chat", owner=_OWNER)
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-shskip-1",
+        now=_NOW,
+    )
+    chat1.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-shskip-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    ask = chat1.handle_message(
+        "Импортировал всё, кроме to wrap up", now=_NOW + timedelta(minutes=2)
+    )
+    assert ask.wrote_state is False
+    assert ask.needs_clarification is True
+
+    # Fresh backend / process replies "Последнюю" -> MUST keep "to wrap up" in queue!
+    fresh_backend = GoogleDriveSheetsBackend(transport)
+    assert fresh_backend.connect_existing(owner=_OWNER) is not None
+    fresh_chat = ReWordAssistant(
+        fresh_backend, chat_id="sheets-skip-chat", owner=_OWNER
+    )
+    confirm = fresh_chat.handle_message(
+        "Последнюю", operation_id="op-shskip-conf", now=_NOW + timedelta(minutes=3)
+    )
+    assert confirm.wrote_state is True
+    assert confirm.queue_size == 1
+    assert [c.current_version.payload.study_form for c in fresh_chat.get_queue()] == [
+        "to wrap up"
+    ]
+    assert [
+        c.study_form for c in parse_cards(fresh_backend.read_csv(), strict_quoting=True)
+    ] == ["to wrap up"]

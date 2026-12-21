@@ -280,6 +280,18 @@ class _ChildSpec:
     prefix: str
 
 
+@dataclass(frozen=True, slots=True)
+class PendingDisambiguation:
+    """Per-chat pending import disambiguation context persisted across calls."""
+
+    export_ids: tuple[str, ...] = ()
+    skipped_expressions: tuple[str, ...] = ()
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.export_ids
+
+
 class DriveBackend(Protocol):
     faults: DriveFaultConfig
 
@@ -299,8 +311,16 @@ class DriveBackend(Protocol):
         self, *, chat_scope: str = ""
     ) -> tuple[str, ...]: ...
 
+    def load_pending_disambiguation_context(
+        self, *, chat_scope: str = ""
+    ) -> PendingDisambiguation: ...
+
     def save_pending_disambiguation(
-        self, export_ids: tuple[str, ...], *, chat_scope: str = ""
+        self,
+        export_ids: tuple[str, ...],
+        *,
+        chat_scope: str = "",
+        skipped_expressions: tuple[str, ...] = (),
     ) -> None: ...
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]: ...
@@ -738,7 +758,7 @@ class _InMemoryStorageBase:
         self._state: WorkspaceState | None = None
         self._version_history: list[WorkspaceState] = []
         self._pending_delayed_csv: tuple[str, int] | None = None
-        self._pending_disambiguation_by_scope: dict[str, tuple[str, ...]] = {}
+        self._pending_disambiguation_by_scope: dict[str, PendingDisambiguation] = {}
         self._id_counter = 0
 
     def set_before_commit_hook(
@@ -1182,21 +1202,39 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
             self.verify_resource_guards()
             return self._require_state()
 
-    def load_pending_disambiguation(self, *, chat_scope: str = "") -> tuple[str, ...]:
+    def load_pending_disambiguation_context(
+        self, *, chat_scope: str = ""
+    ) -> PendingDisambiguation:
         with self._lock:
             if self._state is not None:
                 self.verify_resource_guards()
-            return self._pending_disambiguation_by_scope.get(chat_scope, ())
+            return self._pending_disambiguation_by_scope.get(
+                chat_scope, PendingDisambiguation()
+            )
+
+    def load_pending_disambiguation(self, *, chat_scope: str = "") -> tuple[str, ...]:
+        return self.load_pending_disambiguation_context(
+            chat_scope=chat_scope
+        ).export_ids
 
     def save_pending_disambiguation(
-        self, export_ids: tuple[str, ...], *, chat_scope: str = ""
+        self,
+        export_ids: tuple[str, ...],
+        *,
+        chat_scope: str = "",
+        skipped_expressions: tuple[str, ...] = (),
     ) -> None:
         with self._lock:
             if self._state is not None:
                 self.verify_resource_guards()
             cleaned = tuple(item for item in export_ids if item)
+            cleaned_skips = tuple(s.strip() for s in skipped_expressions if s.strip())
             if cleaned:
-                self._pending_disambiguation_by_scope[chat_scope] = cleaned
+                self._pending_disambiguation_by_scope[chat_scope] = (
+                    PendingDisambiguation(
+                        export_ids=cleaned, skipped_expressions=cleaned_skips
+                    )
+                )
             else:
                 self._pending_disambiguation_by_scope.pop(chat_scope, None)
 
