@@ -85,6 +85,8 @@ _EXPECTED_LEGACY_MIGRATED_CARDS = 3
 _EXPECTED_LEGACY_FINAL_CARDS = 4
 _EXPECTED_LEGACY_FINAL_REVISION = 4
 _SETTINGS_LOG_START_COL = 4
+_SETTINGS_PENDING_START_COL = 11
+_SETTINGS_PENDING_END_COL = 14
 _COMMIT_LOG_COL_COUNT = 6
 _COMMIT_LOG_MIN_ROW_LEN = 10
 _COMMIT_LOG_PAYLOAD_COL = 9
@@ -193,6 +195,9 @@ class FakeGoogleTransport:
         self.before_append_hook: Callable[[HttpRequest], None] | None = None
         self.before_batch_update_hook: Callable[[HttpRequest], None] | None = None
         self.before_read_commit_log_hook: Callable[[HttpRequest], None] | None = None
+        self.after_request_hook: Callable[[HttpRequest, HttpResponse], None] | None = (
+            None
+        )
         self._seq = 0
 
     def next_id(self, prefix: str) -> str:
@@ -251,10 +256,14 @@ class FakeGoogleTransport:
 
             query = urllib.parse.parse_qs(parsed.query)
             if parsed.netloc == "www.googleapis.com":
-                return self._route_drive(request, parsed.path, query)
-            if parsed.netloc == "sheets.googleapis.com":
-                return self._route_sheets(request, parsed.path)
-            return _json_resp(HTTPStatus.NOT_FOUND, {"error": "unknown host"})
+                response = self._route_drive(request, parsed.path, query)
+            elif parsed.netloc == "sheets.googleapis.com":
+                response = self._route_sheets(request, parsed.path)
+            else:
+                response = _json_resp(HTTPStatus.NOT_FOUND, {"error": "unknown host"})
+        if self.after_request_hook is not None:
+            self.after_request_hook(request, response)
+        return response
 
     def _route_drive(
         self, request: HttpRequest, path: str, query: dict[str, list[str]]
@@ -2533,9 +2542,11 @@ def test_p0_5_concurrent_chat_disambiguation_saves_never_overwrite_each_other() 
     exp1_id, exp2_id = (exp.export_id for exp in b1.load_state().exports[:2])
 
     barrier = threading.Barrier(2)
+    barrier_hits: list[int] = []
 
     def _sync_append(request: HttpRequest) -> None:
-        if "Settings!L%3AN:append" in request.url:
+        if "Settings!L:N:append" in urllib.parse.unquote(request.url):
+            barrier_hits.append(1)
             barrier.wait(timeout=5)
 
     transport.before_append_hook = _sync_append
@@ -2565,6 +2576,7 @@ def test_p0_5_concurrent_chat_disambiguation_saves_never_overwrite_each_other() 
     transport.before_append_hook = None
 
     assert not errors
+    assert len(barrier_hits) == _EXPECTED_CONCURRENT_CARDS
     assert b1.load_pending_disambiguation(chat_scope=scope1) == (exp1_id, exp2_id)
     assert b2.load_pending_disambiguation(chat_scope=scope2) == (
         exp1_id,
@@ -2623,4 +2635,267 @@ def test_p0_3_confirm_with_skips_persists_across_sheets_disambiguation_reply() -
     ]
     assert [
         c.study_form for c in parse_cards(fresh_backend.read_csv(), strict_quoting=True)
+    ] == ["to wrap up"]
+
+
+def test_standards_p1_unknown_skip_pii_never_written_to_sheets() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    chat = ReWordAssistant(backend, chat_id="pii-guard-chat", owner=_OWNER)
+    chat.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-pii-1",
+        now=_NOW,
+    )
+    chat.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-pii-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+
+    req_before = len(transport.requests)
+    pii_phrase = "Импортировал всё, кроме sample@example.invalid"
+    resp = chat.handle_message(pii_phrase, now=_NOW + timedelta(minutes=2))
+    assert resp.wrote_state is False
+    assert resp.needs_clarification is True
+    assert len(chat.get_queue()) == _EXPECTED_CONCURRENT_CARDS
+
+    # Zero writes to Sheets/Drive when an unknown skip expression is rejected.
+    write_reqs = [
+        req
+        for req in transport.requests[req_before:]
+        if req.method in {"POST", "PATCH", "PUT", "DELETE"}
+    ]
+    assert not write_reqs
+
+    db_file = transport.files[setup.settings.database_id]
+    all_cells = "\n".join(
+        "\t".join(row) for rows in db_file.sheets.values() for row in rows
+    )
+    assert "sample@example.invalid" not in all_cells
+
+    # Even for a valid skip, Settings!L:N persists ONLY opaque card_id (no study_form).
+    valid_ask = chat.handle_message(
+        "Импортировал всё, кроме to wrap up", now=_NOW + timedelta(minutes=3)
+    )
+    assert valid_ask.wrote_state is False
+    assert valid_ask.needs_clarification is True
+    pending_cells = "\n".join(
+        "\t".join(row[_SETTINGS_PENDING_START_COL:_SETTINGS_PENDING_END_COL])
+        for row in db_file.sheets["Settings"]
+        if len(row) > _SETTINGS_PENDING_START_COL
+    )
+    assert "to wrap up" not in pending_cells
+    wrap_card = next(
+        c
+        for c in chat.get_queue()
+        if c.current_version.payload.study_form == "to wrap up"
+    )
+    assert wrap_card.card_id in pending_cells
+
+
+def test_p0_1_concurrent_rebuild_csv_and_restore_never_corrupts_settings() -> None:
+    transport = FakeGoogleTransport()
+    b_restore = GoogleDriveSheetsBackend(transport)
+    setup = b_restore.setup_workspace(owner=_OWNER, now=_NOW)
+    card1 = _make_rich_card()
+    b_restore.commit_state(replace(b_restore.load_state(), cards=(card1,)))
+    old_link = b_restore.rebuild_csv()
+
+    b_rebuild = GoogleDriveSheetsBackend(transport, settings=setup.settings)
+    old_csv_id = setup.settings.csv_file_id
+    restore_done = False
+
+    # Semantically hook right after write_csv's media read-back (alt=media),
+    # right before write_csv persists SYNCED — delete old CSV and restore a new one!
+    def _restore_after_media_read(request: HttpRequest, _resp: HttpResponse) -> None:
+        nonlocal restore_done
+        if (
+            not restore_done
+            and request.method == "GET"
+            and f"/drive/v3/files/{old_csv_id}" in request.url
+            and "alt=media" in request.url
+        ):
+            restore_done = True
+            transport.files.pop(old_csv_id)
+            b_restore.restore_deleted_csv(confirmed=True)
+
+    transport.after_request_hook = _restore_after_media_read
+    try:
+        with pytest.raises(CsvWriteError):
+            b_rebuild.rebuild_csv()
+    finally:
+        transport.after_request_hook = None
+
+    assert restore_done is True
+
+    # Subsequent connect_existing, status, setup_workspace, and read_csv MUST succeed
+    # and never return the stale link to the deleted CSV!
+    fresh = GoogleDriveSheetsBackend(transport)
+    connected = fresh.connect_existing(owner=_OWNER)
+    assert connected is not None
+    assert connected.settings.csv_file_id != old_csv_id
+    assert connected.settings.csv_link != old_link
+    _, status_resp = ReWordAssistant(fresh, chat_id="s", owner=_OWNER).status(now=_NOW)
+    assert status_resp.queue_size == 1
+    assert status_resp.csv_link == connected.settings.csv_link
+    re_setup = GoogleDriveSheetsBackend(transport).setup_workspace(
+        owner=_OWNER, now=_NOW
+    )
+    assert re_setup.settings.csv_file_id == connected.settings.csv_file_id
+    assert re_setup.csv_verified is True
+    assert parse_cards(fresh.read_csv(), strict_quoting=True) == (
+        card1.current_version.payload,
+    )
+
+
+def test_p0_2_concurrent_setup_and_restore_never_creates_duplicate_csv() -> None:
+    transport = FakeGoogleTransport()
+    b_restore = GoogleDriveSheetsBackend(transport)
+    setup = b_restore.setup_workspace(owner=_OWNER, now=_NOW)
+    card1 = _make_rich_card()
+    b_restore.commit_state(replace(b_restore.load_state(), cards=(card1,)))
+    b_restore.rebuild_csv()
+
+    old_csv_id = setup.settings.csv_file_id
+    transport.files.pop(old_csv_id)
+
+    # True 2-thread race: Thread 1 (setup_workspace) reads stale folder + old_csv_id,
+    # pauses right at sheets_ensure_tabs (GET /v4/spreadsheets/{db_id}) BEFORE
+    # _init_or_reuse_remote_state; Thread 2 completes restore_deleted_csv committing
+    # csv_new; Thread 1 resumes and MUST NOT revert csv_new to old_csv_id!
+    setup_at_tabs = threading.Event()
+    restore_finished = threading.Event()
+    setup_results: list[tuple[str, bool]] = []
+    errors: list[Exception] = []
+
+    def _pause_setup_before_init(request: HttpRequest, _resp: HttpResponse) -> None:
+        if (
+            not setup_at_tabs.is_set()
+            and request.method == "GET"
+            and "sheets.properties" in urllib.parse.unquote(request.url)
+        ):
+            setup_at_tabs.set()
+            assert restore_finished.wait(timeout=5)
+
+    transport.after_request_hook = _pause_setup_before_init
+
+    def _run_setup() -> None:
+        try:
+            res = GoogleDriveSheetsBackend(transport).setup_workspace(
+                owner=_OWNER, now=_NOW
+            )
+            setup_results.append((res.settings.csv_file_id, res.csv_verified))
+        except Exception as exc:  # ruff: ignore[catch-exception-or-base-exception]
+            errors.append(exc)
+
+    setup_thread = threading.Thread(target=_run_setup)
+    setup_thread.start()
+    assert setup_at_tabs.wait(timeout=5)
+    try:
+        new_link, changed = b_restore.restore_deleted_csv(confirmed=True)
+        assert changed is True
+    finally:
+        restore_finished.set()
+        setup_thread.join(timeout=10)
+        transport.after_request_hook = None
+
+    assert not errors
+    restored_id = b_restore.load_state().settings.csv_file_id
+    assert restored_id != old_csv_id
+    assert setup_results == [(restored_id, True)]
+    assert [
+        f.file_id
+        for f in transport.files.values()
+        if not f.trashed
+        and f.mime_type == _CSV_MIME
+        and setup.settings.folder_id in f.parents
+    ] == [restored_id]
+    assert transport.files[restored_id].name == "ReWord.csv"
+
+    # Follow-up status and setup MUST succeed cleanly with the restored link!
+    fresh = GoogleDriveSheetsBackend(transport)
+    assert fresh.connect_existing(owner=_OWNER) is not None
+    assert (
+        ReWordAssistant(fresh, chat_id="s2", owner=_OWNER).status(now=_NOW)[1].csv_link
+        == new_link
+    )
+    re_setup = GoogleDriveSheetsBackend(transport).setup_workspace(
+        owner=_OWNER, now=_NOW
+    )
+    assert re_setup.csv_verified is True
+    assert re_setup.settings.csv_link == new_link
+    assert parse_cards(b_restore.read_csv(), strict_quoting=True) == (
+        card1.current_version.payload,
+    )
+
+
+def test_p1_deleted_csv_with_empty_queue_never_reports_verified_link() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+    assert backend.load_state().cards == ()
+
+    # Permanently delete ReWord.csv while queue is empty!
+    transport.files.pop(setup.settings.csv_file_id)
+
+    fresh_backend = GoogleDriveSheetsBackend(transport)
+    asst = ReWordAssistant(fresh_backend, chat_id="empty-del", owner=_OWNER)
+    res, resp = asst.setup(now=_NOW)
+    assert res.csv_verified is False
+    assert resp.csv_link is None
+    assert resp.csv_stale is True
+    assert fresh_backend.get_verified_csv_link() is None
+
+
+def test_p1_legacy_7efb974_skipped_expressions_preserved_after_upgrade() -> None:
+    transport = FakeGoogleTransport()
+    backend = GoogleDriveSheetsBackend(transport)
+    setup = backend.setup_workspace(owner=_OWNER, now=_NOW)
+
+    chat_id = "upgrade-skip-chat"
+    chat = ReWordAssistant(backend, chat_id=chat_id, owner=_OWNER)
+    chat.add_expression(
+        CardDraftRequest(raw_expression="to follow up on"),
+        operation_id="op-upg-1",
+        now=_NOW,
+    )
+    chat.add_expression(
+        CardDraftRequest(raw_expression="to wrap up"),
+        operation_id="op-upg-2",
+        now=_NOW + timedelta(minutes=1),
+    )
+    exp1_id, exp2_id = (exp.export_id for exp in backend.load_state().exports[:2])
+
+    # Inject a genuine 7efb974-format Settings!L:N entry using "skipped_expressions".
+    scope = hashlib.sha256(chat_id.encode("utf-8")).hexdigest()[:16]
+    legacy_obj: dict[str, list[str]] = {
+        "export_ids": [exp1_id, exp2_id],
+        "skipped_expressions": ["to wrap up"],
+    }
+    legacy_payload = json_dumps(legacy_obj, ensure_ascii=False, separators=(",", ":"))
+    db_file = transport.files[setup.settings.database_id]
+    row = [""] * _SETTINGS_PENDING_END_COL
+    row[_SETTINGS_PENDING_START_COL] = scope
+    row[_SETTINGS_PENDING_START_COL + 1] = legacy_payload
+    row[_SETTINGS_PENDING_START_COL + 2] = "pend-legacy7efb"
+    db_file.sheets["Settings"].append(row)
+
+    # Fresh assistant on new version replies "Последнюю" -> "to wrap up" MUST remain!
+    upgraded_backend = GoogleDriveSheetsBackend(transport)
+    assert upgraded_backend.connect_existing(owner=_OWNER) is not None
+    upgraded_chat = ReWordAssistant(upgraded_backend, chat_id=chat_id, owner=_OWNER)
+    confirm = upgraded_chat.handle_message(
+        "Последнюю", operation_id="op-upg-conf", now=_NOW + timedelta(minutes=2)
+    )
+    assert confirm.wrote_state is True
+    assert confirm.queue_size == 1
+    assert [
+        c.current_version.payload.study_form for c in upgraded_chat.get_queue()
+    ] == ["to wrap up"]
+    assert [
+        c.study_form
+        for c in parse_cards(upgraded_backend.read_csv(), strict_quoting=True)
     ] == ["to wrap up"]

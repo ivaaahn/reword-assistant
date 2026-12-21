@@ -332,8 +332,13 @@ _DISAMBIG_LATEST_COUNT_RE = re.compile(
     rf"(?P<count>{_COUNT_TOKEN_ALT})(?:\s+карточ\w*)?\s*[.!?]*$",
     re.IGNORECASE,
 )
-_DISAMBIG_EARLIER_COUNT_RE = re.compile(
-    r"^\s*(?:предыдущ(?:ие|ую|ая|их)|перв(?:ые|ую|ая|ых)|стар(?:ую|ые|ая))\s+"
+_DISAMBIG_PREVIOUS_COUNT_RE = re.compile(
+    r"^\s*предыдущ(?:ие|ую|ая|их)\s+"
+    rf"(?P<count>{_COUNT_TOKEN_ALT})(?:\s+карточ\w*)?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+_DISAMBIG_FIRST_COUNT_RE = re.compile(
+    r"^\s*(?:перв(?:ые|ую|ая|ых)|стар(?:ую|ые|ая))\s+"
     rf"(?P<count>{_COUNT_TOKEN_ALT})(?:\s+карточ\w*)?\s*[.!?]*$",
     re.IGNORECASE,
 )
@@ -341,9 +346,11 @@ _DISAMBIG_LATEST_ORD_RE = re.compile(
     r"^\s*(?:последн(?:юю|яя|ие|\u0435\u0435)|нов(?:ую|ая|ые)|вс[её]|всю)\s*[.!?]*$",
     re.IGNORECASE,
 )
-_DISAMBIG_EARLIER_ORD_RE = re.compile(
-    r"^\s*(?:предыдущ(?:ую|ая|ие)|перв(?:ую|ая|ые)|стар(?:ую|ая|ые))\s*[.!?]*$",
-    re.IGNORECASE,
+_DISAMBIG_PREVIOUS_ORD_RE = re.compile(
+    r"^\s*предыдущ(?:ую|ая|ие)\s*[.!?]*$", re.IGNORECASE
+)
+_DISAMBIG_FIRST_ORD_RE = re.compile(
+    r"^\s*(?:перв(?:ую|ая|ые)|стар(?:ую|ая|ые))\s*[.!?]*$", re.IGNORECASE
 )
 _DISAMBIG_BARE_COUNT_RE = re.compile(
     rf"^\s*(?P<count>{_COUNT_TOKEN_ALT})(?:\s+карточ\w*)?\s*[.!?]*$", re.IGNORECASE
@@ -1305,8 +1312,10 @@ def _parse_contextual_disambiguation_choice(
 ) -> tuple[str, int | None] | None:
     if _DISAMBIG_LATEST_ORD_RE.match(lower) is not None:
         return ("latest", None)
-    if _DISAMBIG_EARLIER_ORD_RE.match(lower) is not None:
-        return ("earlier", None)
+    if _DISAMBIG_PREVIOUS_ORD_RE.match(lower) is not None:
+        return ("previous", None)
+    if _DISAMBIG_FIRST_ORD_RE.match(lower) is not None:
+        return ("first", None)
     ver_match = _DISAMBIG_VERSION_RE.match(lower)
     if ver_match is not None:
         ver_num = int(ver_match["ver"])
@@ -1327,7 +1336,8 @@ def _parse_disambiguation_choice(
 
     for pattern, kind in (
         (_DISAMBIG_LATEST_COUNT_RE, "latest"),
-        (_DISAMBIG_EARLIER_COUNT_RE, "earlier"),
+        (_DISAMBIG_PREVIOUS_COUNT_RE, "previous"),
+        (_DISAMBIG_FIRST_COUNT_RE, "first"),
     ):
         match = pattern.match(lower)
         if match is not None:
@@ -1368,27 +1378,27 @@ def _export_has_any_confirmed(exp: ExportRecord) -> bool:
     )
 
 
-def _confirm_happened_after_export_created(
-    state: WorkspaceState, confirmed_export_id: str, target_export: ExportRecord
+def _confirmed_export_overlaps_wave(
+    state: WorkspaceState, confirmed_exp: ExportRecord, distinct: Sequence[ExportRecord]
 ) -> bool:
-    confirm_idx: int | None = None
-    for idx, entry in enumerate(state.history):
-        if (
-            entry.action is HistoryAction.CONFIRM_IMPORT
-            and confirmed_export_id in entry.summary
-        ):
-            confirm_idx = idx
-    if confirm_idx is None:
+    distinct_card_ids = {item.card_id for exp in distinct for item in exp.items}
+    exp_card_ids = {item.card_id for item in confirmed_exp.items}
+    if exp_card_ids & distinct_card_ids:
+        return True
+    cards_by_id = {c.card_id: c for c in state.cards}
+    confirmed_times = [
+        cards_by_id[item.card_id].updated_at
+        for item in confirmed_exp.items
+        if item.card_id in cards_by_id
+        and (
+            item.version_id in confirmed_exp.confirmed_version_ids
+            or confirmed_exp.status_for_version(item.version_id)
+            is ExportItemStatus.CONFIRMED
+        )
+    ]
+    if not confirmed_times:
         return False
-    target_forms = {item.study_form.lower() for item in target_export.items}
-    for idx, entry in enumerate(state.history):
-        if idx >= confirm_idx:
-            break
-        if entry.action is HistoryAction.ADD:
-            summary_lower = entry.summary.lower()
-            if any(form in summary_lower for form in target_forms):
-                return True
-    return False
+    return distinct[0].created_at <= max(confirmed_times)
 
 
 def _has_confirmed_export_relative_to_distinct(
@@ -1400,7 +1410,6 @@ def _has_confirmed_export_relative_to_distinct(
     if not distinct:
         return False
     distinct_ids = {exp.export_id for exp in distinct}
-    distinct_card_ids = {item.card_id for exp in distinct for item in exp.items}
     first_id = distinct[0].export_id
     last_id = distinct[-1].export_id
     first_idx = next(
@@ -1415,15 +1424,12 @@ def _has_confirmed_export_relative_to_distinct(
         if direction == "earlier"
         else state.exports[last_idx + 1 :]
     )
-    for exp in candidates:
-        if exp.export_id in distinct_ids or not _export_has_any_confirmed(exp):
-            continue
-        exp_card_ids = {item.card_id for item in exp.items}
-        if exp_card_ids & distinct_card_ids or _confirm_happened_after_export_created(
-            state, exp.export_id, distinct[0]
-        ):
-            return True
-    return False
+    return any(
+        exp.export_id not in distinct_ids
+        and _export_has_any_confirmed(exp)
+        and _confirmed_export_overlaps_wave(state, exp, distinct)
+        for exp in candidates
+    )
 
 
 def _match_disambiguation_export(
@@ -1437,17 +1443,88 @@ def _match_disambiguation_export(
     if kind == "version" and count is not None:
         return _match_version_disambiguation_export(distinct, cards_by_id, count)
     if count is not None:
+        pool = distinct[:-1] if kind == "previous" and len(distinct) > 1 else distinct
         size_matches = [
             exp
-            for exp in distinct
+            for exp in pool
             if len(_export_active_signature(exp, cards_by_id)) == count
         ]
         if not size_matches:
             return None
-        return size_matches[0] if kind == "earlier" else size_matches[-1]
-    if kind == "earlier":
-        return distinct[0]
-    return distinct[-1] if kind == "latest" else None
+        return size_matches[0] if kind == "first" else size_matches[-1]
+    ordinal_targets: dict[str, ExportRecord | None] = {
+        "first": distinct[0],
+        "previous": distinct[-2] if len(distinct) > 1 else None,
+        "latest": distinct[-1],
+    }
+    return ordinal_targets.get(kind)
+
+
+def _match_skip_expressions_to_card_ids(
+    active_items: Sequence[ExportItem],
+    skipped_expressions: Sequence[str],
+    seen: set[str],
+) -> tuple[list[str], list[str]]:
+    resolved: list[str] = []
+    unresolved: list[str] = []
+    for raw_skip in skipped_expressions:
+        cleaned = raw_skip.strip()
+        if not cleaned:
+            continue
+        matched_ids = [
+            item.card_id
+            for item in active_items
+            if _match_skipped_expression(item.study_form, (cleaned,))
+        ]
+        if not matched_ids:
+            unresolved.append(raw_skip)
+            continue
+        for cid in matched_ids:
+            if cid not in seen:
+                seen.add(cid)
+                resolved.append(cid)
+    return resolved, unresolved
+
+
+def _resolve_skipped_card_ids(
+    exports: Sequence[ExportRecord],
+    cards_by_id: dict[str, QueueCard],
+    *,
+    skipped_expressions: Sequence[str],
+    skipped_card_ids: Sequence[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    active_items = [
+        item
+        for exp in exports
+        for item in exp.items
+        if exp.status_for_version(item.version_id) is ExportItemStatus.PENDING
+        and (c := cards_by_id.get(item.card_id)) is not None
+        and c.state is CardQueueState.QUEUED
+    ]
+    active_ids = {item.card_id for item in active_items}
+    resolved: list[str] = []
+    seen: set[str] = set()
+    unresolved: list[str] = []
+
+    for cid in skipped_card_ids:
+        cleaned = cid.strip()
+        if not cleaned:
+            continue
+        if cleaned in active_ids:
+            if cleaned not in seen:
+                seen.add(cleaned)
+                resolved.append(cleaned)
+        elif (card := cards_by_id.get(cleaned)) is not None and (
+            card.state is CardQueueState.QUEUED
+        ):
+            unresolved.append(card.current_version.payload.study_form)
+
+    expr_resolved, expr_unresolved = _match_skip_expressions_to_card_ids(
+        active_items, skipped_expressions, seen
+    )
+    resolved.extend(expr_resolved)
+    unresolved.extend(expr_unresolved)
+    return tuple(resolved), tuple(unresolved)
 
 
 def _resolve_target_export(
@@ -2379,13 +2456,13 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         return self._load_pending_disambiguation_context().export_ids
 
     def _save_pending_disambiguation(
-        self, export_ids: tuple[str, ...], *, skipped_expressions: tuple[str, ...] = ()
+        self, export_ids: tuple[str, ...], *, skipped_card_ids: tuple[str, ...] = ()
     ) -> None:
         try:
             self.backend.save_pending_disambiguation(
                 export_ids,
                 chat_scope=self._chat_scope,
-                skipped_expressions=skipped_expressions,
+                skipped_card_ids=skipped_card_ids,
             )
         except DatabaseRecoveryRequiredError:
             return
@@ -2451,7 +2528,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         distinct: Sequence[ExportRecord],
         cards_by_id: dict[str, QueueCard],
         reason_prefix: str,
-        skipped_expressions: tuple[str, ...] = (),
+        skipped_card_ids: tuple[str, ...] = (),
     ) -> AssistantResponse:
         q_size = _queue_size(state)
         verified_link = self.backend.get_verified_csv_link()
@@ -2459,7 +2536,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             _, options_msg = _build_disambiguation_options(distinct, cards_by_id)
             self._save_pending_disambiguation(
                 tuple(exp.export_id for exp in distinct),
-                skipped_expressions=skipped_expressions,
+                skipped_card_ids=skipped_card_ids,
             )
             return AssistantResponse(
                 message=f"{reason_prefix} {options_msg}".strip(),
@@ -2468,10 +2545,15 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 queue_size=q_size,
                 csv_link=verified_link,
             )
-        self._clear_disambiguation_state()
         if len(distinct) == 1:
             only_exp = distinct[0]
             only_count = len(_export_active_signature(only_exp, cards_by_id))
+            if skipped_card_ids:
+                self._save_pending_disambiguation(
+                    (only_exp.export_id,), skipped_card_ids=skipped_card_ids
+                )
+            else:
+                self._clear_disambiguation_state()
             return AssistantResponse(
                 message=(
                     f"{reason_prefix} Осталась выгрузка {only_exp.export_id} "
@@ -2483,6 +2565,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 queue_size=q_size,
                 csv_link=verified_link,
             )
+        self._clear_disambiguation_state()
         return AssistantResponse(
             message="Нет неподтверждённых выгрузок для закрытия.",
             wrote_state=False,
@@ -2491,13 +2574,14 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             csv_link=verified_link,
         )
 
-    def _resolve_explicit_export_id_reply(
+    def _resolve_explicit_export_id_reply(  # ruff: ignore[too-many-parameters]
         self,
         text: str,
         *,
         now: datetime,
         operation_id: str | None,
         skipped_expressions: Sequence[str] = (),
+        skipped_card_ids: Sequence[str] = (),
         error_on_missing: bool = False,
     ) -> AssistantResponse | None:
         raw_id = _find_raw_export_id(text)
@@ -2522,6 +2606,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         return self.confirm_import(
             export_id=matched_id,
             skipped_expressions=skipped_expressions,
+            skipped_card_ids=skipped_card_ids,
             operation_id=operation_id,
             now=now,
         ).response
@@ -2551,8 +2636,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     ) -> AssistantResponse | None:
         kind = choice[0]
         presented = pending_ctx.export_ids
-        preserved_skips = pending_ctx.skipped_expressions
-        if kind == "earlier":
+        preserved_card_ids = pending_ctx.skipped_card_ids
+        if kind in {"first", "previous"}:
             if len(distinct) <= 1:
                 reason = (
                     "Предыдущая выгрузка уже была подтверждена ранее."
@@ -2566,7 +2651,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                     distinct=distinct,
                     cards_by_id=cards_by_id,
                     reason_prefix=reason,
-                    skipped_expressions=preserved_skips,
+                    skipped_card_ids=preserved_card_ids,
                 )
             if not presented and _has_confirmed_export_relative_to_distinct(
                 state, distinct, direction="earlier"
@@ -2579,7 +2664,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                         "Предыдущая выгрузка уже была подтверждена ранее — "
                         "повтор не применяется к следующей выгрузке автоматически."
                     ),
-                    skipped_expressions=preserved_skips,
+                    skipped_card_ids=preserved_card_ids,
                 )
         if (
             kind == "latest"
@@ -2594,7 +2679,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 distinct=distinct,
                 cards_by_id=cards_by_id,
                 reason_prefix="Последняя выгрузка уже была подтверждена ранее.",
-                skipped_expressions=preserved_skips,
+                skipped_card_ids=preserved_card_ids,
             )
         return None
 
@@ -2605,7 +2690,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         distinct: Sequence[ExportRecord],
         cards_by_id: dict[str, QueueCard],
         choice: tuple[str, int | None],
-        preserved_skips: tuple[str, ...],
+        preserved_card_ids: tuple[str, ...],
         from_disambiguation_reply: bool = False,
     ) -> tuple[ExportRecord | None, AssistantResponse | None]:
         presented = self._load_pending_disambiguation()
@@ -2619,7 +2704,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 cards_by_id=cards_by_id,
                 choice=choice,
                 pending_ctx=PendingDisambiguation(
-                    export_ids=active_presented, skipped_expressions=preserved_skips
+                    export_ids=active_presented, skipped_card_ids=preserved_card_ids
                 ),
             )
             if repeat_guard is not None:
@@ -2635,7 +2720,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                     "После предыдущего вопроса появились новые карточки или "
                     "выгрузки, поэтому относительный ответ устарел."
                 ),
-                skipped_expressions=preserved_skips,
+                skipped_card_ids=preserved_card_ids,
             )
         presented_set = set(presented)
         presented_distinct = [exp for exp in distinct if exp.export_id in presented_set]
@@ -2646,15 +2731,16 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 distinct=distinct,
                 cards_by_id=cards_by_id,
                 reason_prefix="После предыдущего вопроса состав очереди изменился.",
-                skipped_expressions=preserved_skips,
+                skipped_card_ids=preserved_card_ids,
             )
         return matched, None
 
-    def _confirm_disambiguation_choice(
+    def _confirm_disambiguation_choice(  # ruff: ignore[too-many-parameters]
         self,
         target_text: str,
         *,
         effective_skips: Sequence[str],
+        effective_card_ids: Sequence[str],
         now: datetime,
         operation_id: str | None,
         from_disambiguation_reply: bool = False,
@@ -2664,14 +2750,19 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             return None
         state = self.backend.load_state()
         distinct, cards_by_id = _collect_distinct_unconfirmed_exports(state, now)
-        preserved_skips = tuple(effective_skips)
+        preserved_card_ids, _ = _resolve_skipped_card_ids(
+            distinct,
+            cards_by_id,
+            skipped_expressions=effective_skips,
+            skipped_card_ids=effective_card_ids,
+        )
 
         matched, stale_resp = self._match_disambiguation_considering_staleness(
             state=state,
             distinct=distinct,
             cards_by_id=cards_by_id,
             choice=choice,
-            preserved_skips=preserved_skips,
+            preserved_card_ids=preserved_card_ids,
             from_disambiguation_reply=from_disambiguation_reply,
         )
         if stale_resp is not None:
@@ -2679,7 +2770,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         if matched is not None:
             return self.confirm_import(
                 export_id=matched.export_id,
-                skipped_expressions=preserved_skips,
+                skipped_expressions=effective_skips,
+                skipped_card_ids=effective_card_ids,
                 operation_id=operation_id,
                 now=now,
             ).response
@@ -2688,7 +2780,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             distinct=distinct,
             cards_by_id=cards_by_id,
             reason_prefix="",
-            skipped_expressions=preserved_skips,
+            skipped_card_ids=preserved_card_ids,
         )
 
     def _handle_import_negation(self) -> AssistantResponse:
@@ -2784,16 +2876,20 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         from_disambiguation_reply: bool = False,
     ) -> AssistantResponse:
         effective_skips: tuple[str, ...] = tuple(skipped_expressions)
+        effective_card_ids: tuple[str, ...] = ()
         if not effective_skips:
             pending_ctx = self._load_pending_disambiguation_context()
-            if pending_ctx.skipped_expressions:
-                effective_skips = pending_ctx.skipped_expressions
+            if pending_ctx.skipped_card_ids:
+                effective_card_ids = pending_ctx.skipped_card_ids
+            if pending_ctx.legacy_skipped_expressions:
+                effective_skips = pending_ctx.legacy_skipped_expressions
 
         id_resp = self._resolve_explicit_export_id_reply(
             target_text,
             now=now,
             operation_id=operation_id,
             skipped_expressions=effective_skips,
+            skipped_card_ids=effective_card_ids,
             error_on_missing=True,
         )
         if id_resp is not None:
@@ -2802,6 +2898,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         choice_resp = self._confirm_disambiguation_choice(
             target_text,
             effective_skips=effective_skips,
+            effective_card_ids=effective_card_ids,
             now=now,
             operation_id=operation_id,
             from_disambiguation_reply=from_disambiguation_reply,
@@ -2822,6 +2919,22 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             csv_link=self.backend.get_verified_csv_link(),
         )
 
+    def _execute_confirm_all(
+        self, *, now: datetime, operation_id: str | None
+    ) -> AssistantResponse:
+        pending_ctx = self._load_pending_disambiguation_context()
+        use_single_pending = len(pending_ctx.export_ids) == 1
+        preserved_card_ids = pending_ctx.skipped_card_ids if use_single_pending else ()
+        preserved_legacy_skips = (
+            pending_ctx.legacy_skipped_expressions if use_single_pending else ()
+        )
+        return self.confirm_import(
+            skipped_expressions=preserved_legacy_skips,
+            skipped_card_ids=preserved_card_ids,
+            operation_id=operation_id,
+            now=now,
+        ).response
+
     def _execute_import_intent(
         self, intent: _ImportIntent, *, now: datetime, operation_id: str | None
     ) -> AssistantResponse:
@@ -2836,8 +2949,8 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                     unknown_skip_count=intent.unknown_skip_count
                 )
             ),
-            _ImportIntentKind.CONFIRM_ALL: lambda: (
-                self.confirm_import(operation_id=operation_id, now=now).response
+            _ImportIntentKind.CONFIRM_ALL: lambda: self._execute_confirm_all(
+                now=now, operation_id=operation_id
             ),
             _ImportIntentKind.CONFIRM_TARGET: lambda: self._execute_confirm_target(
                 target_text=intent.target_text,
@@ -4241,19 +4354,23 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
 
         return self._run_with_optimistic_retry(_attempt)
 
-    def confirm_import(
+    def confirm_import(  # ruff: ignore[too-many-parameters]
         self,
         *,
         export_id: str | None = None,
         skipped_expressions: Sequence[str] = (),
+        skipped_card_ids: Sequence[str] = (),
         unknown_skip_count: int | None = None,
         operation_id: str | None = None,
         now: datetime | None = None,
     ) -> ConfirmImportResponse:
         ts = _resolve_now(now)
         op_id = _new_op_id("confirm", operation_id)
+        pending_skipped_card_ids: tuple[str, ...] = ()
 
         def _attempt() -> ConfirmImportResponse:
+            nonlocal pending_skipped_card_ids
+            pending_skipped_card_ids = ()
             state = self.backend.load_state()
             q_size = _queue_size(state)
             verified_link = self.backend.get_verified_csv_link()
@@ -4274,6 +4391,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 unknown_skip_count is not None
                 and unknown_skip_count > 0
                 and not skipped_expressions
+                and not skipped_card_ids
             ):
                 return ConfirmImportResponse(
                     response=AssistantResponse(
@@ -4299,12 +4417,44 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
                 now=ts,
             )
             if isinstance(target_or_resp, ConfirmImportResponse):
+                if target_or_resp.disambiguation_options and (
+                    skipped_expressions or skipped_card_ids
+                ):
+                    distinct, cards_by_id = _collect_distinct_unconfirmed_exports(
+                        state, ts
+                    )
+                    resolved_ids, unresolved = _resolve_skipped_card_ids(
+                        distinct,
+                        cards_by_id,
+                        skipped_expressions=skipped_expressions,
+                        skipped_card_ids=skipped_card_ids,
+                    )
+                    if unresolved:
+                        return ConfirmImportResponse(
+                            response=AssistantResponse(
+                                message=(
+                                    "\u041d\u0435 найдены в выгрузке пропущенные "
+                                    f"выражения: {', '.join(unresolved)}. "
+                                    f"Вся очередь ({q_size} карточ.) сохранена "
+                                    "без изменений."
+                                ),
+                                wrote_state=False,
+                                needs_clarification=True,
+                                queue_size=q_size,
+                                csv_link=verified_link,
+                            ),
+                            confirmed_count=0,
+                            remaining_count=q_size,
+                            unresolved_skips=unresolved,
+                        )
+                    pending_skipped_card_ids = resolved_ids
                 return target_or_resp
 
             return self._apply_export_confirmation(
                 state=state,
                 target=target_or_resp,
                 skipped_expressions=skipped_expressions,
+                skipped_card_ids=skipped_card_ids,
                 verified_link=verified_link,
                 op_id=op_id,
                 now=ts,
@@ -4314,7 +4464,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         if result.response.needs_clarification and result.disambiguation_options:
             self._save_pending_disambiguation(
                 tuple(opt[0] for opt in result.disambiguation_options),
-                skipped_expressions=tuple(skipped_expressions),
+                skipped_card_ids=pending_skipped_card_ids,
             )
         elif result.response.wrote_state or not result.response.needs_clarification:
             self._clear_disambiguation_state()
@@ -4368,7 +4518,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
     def _collect_confirmation_changes(
         active_items: Sequence[ExportItem],
         card_map: dict[str, QueueCard],
-        skipped_expressions: Sequence[str],
+        skipped_card_ids: frozenset[str],
         now: datetime,
     ) -> tuple[
         tuple[QueueCard, ...],
@@ -4385,7 +4535,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
 
         for item in active_items:
             card = updated_map[item.card_id]
-            if _match_skipped_expression(item.study_form, skipped_expressions):
+            if item.card_id in skipped_card_ids:
                 skipped_vids.add(item.version_id)
                 continue
             newly_confirmed_vids.add(item.version_id)
@@ -4410,6 +4560,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
         state: WorkspaceState,
         target: ExportRecord,
         skipped_expressions: Sequence[str],
+        skipped_card_ids: Sequence[str],
         verified_link: str | None,
         op_id: str,
         now: datetime,
@@ -4422,14 +4573,11 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             and (c := card_map.get(item.card_id)) is not None
             and c.state is CardQueueState.QUEUED
         )
-        unresolved = tuple(
-            raw_skip
-            for raw_skip in skipped_expressions
-            if raw_skip.strip()
-            and not any(
-                _match_skipped_expression(item.study_form, (raw_skip,))
-                for item in active_items
-            )
+        resolved_skip_ids, unresolved = _resolve_skipped_card_ids(
+            (target,),
+            card_map,
+            skipped_expressions=skipped_expressions,
+            skipped_card_ids=skipped_card_ids,
         )
         if unresolved:
             q_size = _queue_size(state)
@@ -4451,7 +4599,7 @@ class ReWordAssistant:  # ruff: ignore[too-many-public-methods]
             )
 
         changes = self._collect_confirmation_changes(
-            active_items, card_map, skipped_expressions, now
+            active_items, card_map, frozenset(resolved_skip_ids), now
         )
         updated_cards, confirmed_set, skipped_set, superseded_set, routed = changes
         persisted_id, updated_exports = self._update_exports_after_confirm(

@@ -3317,3 +3317,111 @@ def test_p0_4_repeating_confirm_first_never_confirms_next_export() -> None:
     assert [c.current_version.payload.study_form for c in asst2.get_queue()] == [
         "to call off"
     ]
+
+
+def test_p1_1_two_chat_skip_exclusion_preserved_after_other_chat_confirms_first() -> (
+    None
+):
+    for final_reply_mode in ("export_id", "confirm_all"):
+        backend = InMemoryDriveBackend()
+        chat_a = ReWordAssistant(backend, chat_id="chat-a", owner=_OWNER)
+        chat_b = ReWordAssistant(backend, chat_id="chat-b", owner=_OWNER)
+        chat_a.setup(now=_NOW)
+
+        chat_a.add_expression(
+            CardDraftRequest(raw_expression="to follow up on"),
+            operation_id="op-p11-1",
+            now=_NOW,
+        )
+        chat_a.add_expression(
+            CardDraftRequest(raw_expression="to wrap up"),
+            operation_id="op-p11-2",
+            now=_NOW + timedelta(minutes=1),
+        )
+        exp2_id = backend.load_state().exports[1].export_id
+
+        # Chat A asks with exclusion "кроме to wrap up".
+        ask_a = chat_a.handle_message(
+            "Импортировал всё, кроме to wrap up", now=_NOW + timedelta(minutes=2)
+        )
+        assert ask_a.wrote_state is False
+        assert ask_a.needs_clarification is True
+
+        # Chat B confirms the first export ("to follow up on").
+        conf_b = chat_b.handle_message(
+            "Импортировал первую", now=_NOW + timedelta(minutes=3)
+        )
+        assert conf_b.wrote_state is True
+        assert [c.current_version.payload.study_form for c in chat_b.get_queue()] == [
+            "to wrap up"
+        ]
+
+        # Chat A replies "Последнюю" -> stale refresh leaves 1 export (exp2),
+        # and MUST keep "to wrap up" exclusion intact!
+        stale_a = chat_a.handle_message("Последнюю", now=_NOW + timedelta(minutes=4))
+        assert stale_a.wrote_state is False
+        assert stale_a.needs_clarification is True
+        assert exp2_id in stale_a.message
+
+        # Chat A confirms the proposed export ID (or writes "Импортировал") ->
+        # "to wrap up" MUST stay in queue & CSV!
+        reply = exp2_id if final_reply_mode == "export_id" else "Импортировал"
+        chat_a.handle_message(reply, now=_NOW + timedelta(minutes=5))
+        assert [c.current_version.payload.study_form for c in chat_a.get_queue()] == [
+            "to wrap up"
+        ], final_reply_mode
+        assert [c.study_form for c in parse_cards(backend.read_csv())] == [
+            "to wrap up"
+        ], final_reply_mode
+
+
+def test_p1_2_confirm_previous_selects_second_of_three_not_first() -> None:
+    # 3 exports of sizes 1, 2, 3 -> "Импортировал предыдущую" confirms exp2 (2 cards),
+    # leaving ONLY 1 card ("to double-check")!
+    backend_prev, asst_prev = _new_assistant(chat_id="prev-of-3")
+    for idx, expr in enumerate(("to follow up on", "to wrap up", "to double-check")):
+        asst_prev.add_expression(
+            CardDraftRequest(raw_expression=expr),
+            operation_id=f"op-p3-{idx}",
+            now=_NOW + timedelta(minutes=idx),
+        )
+    resp_prev = asst_prev.handle_message(
+        "Импортировал предыдущую", now=_NOW + timedelta(minutes=4)
+    )
+    assert resp_prev.wrote_state is True
+    assert resp_prev.queue_size == 1
+    assert [c.current_version.payload.study_form for c in asst_prev.get_queue()] == [
+        "to double-check"
+    ]
+    assert [c.study_form for c in parse_cards(backend_prev.read_csv())] == [
+        "to double-check"
+    ]
+
+    # Repeating "Импортировал предыдущую" MUST NOT confirm the remaining card!
+    rep_prev = asst_prev.handle_message(
+        "Импортировал предыдущую", now=_NOW + timedelta(minutes=5)
+    )
+    assert rep_prev.wrote_state is False
+    assert rep_prev.needs_clarification is True
+    assert [c.current_version.payload.study_form for c in asst_prev.get_queue()] == [
+        "to double-check"
+    ]
+
+    # Contrast: "Импортировал первую" on 3 exports [1, 2, 3] confirms exp1 (1 card),
+    # leaving 2 cards ("to wrap up", "to double-check")!
+    _, asst_first = _new_assistant(chat_id="first-of-3")
+    for idx, expr in enumerate(("to follow up on", "to wrap up", "to double-check")):
+        asst_first.add_expression(
+            CardDraftRequest(raw_expression=expr),
+            operation_id=f"op-f3-{idx}",
+            now=_NOW + timedelta(minutes=idx),
+        )
+    resp_first = asst_first.handle_message(
+        "Импортировал первую", now=_NOW + timedelta(minutes=4)
+    )
+    assert resp_first.wrote_state is True
+    assert resp_first.queue_size == _TWO
+    assert {c.current_version.payload.study_form for c in asst_first.get_queue()} == {
+        "to wrap up",
+        "to double-check",
+    }

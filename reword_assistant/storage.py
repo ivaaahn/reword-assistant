@@ -285,7 +285,8 @@ class PendingDisambiguation:
     """Per-chat pending import disambiguation context persisted across calls."""
 
     export_ids: tuple[str, ...] = ()
-    skipped_expressions: tuple[str, ...] = ()
+    skipped_card_ids: tuple[str, ...] = ()
+    legacy_skipped_expressions: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
@@ -320,7 +321,7 @@ class DriveBackend(Protocol):
         export_ids: tuple[str, ...],
         *,
         chat_scope: str = "",
-        skipped_expressions: tuple[str, ...] = (),
+        skipped_card_ids: tuple[str, ...] = (),
     ) -> None: ...
 
     def list_database_versions(self) -> tuple[WorkspaceState, ...]: ...
@@ -1222,17 +1223,17 @@ class InMemoryDriveBackend(_InMemoryStorageBase):
         export_ids: tuple[str, ...],
         *,
         chat_scope: str = "",
-        skipped_expressions: tuple[str, ...] = (),
+        skipped_card_ids: tuple[str, ...] = (),
     ) -> None:
         with self._lock:
             if self._state is not None:
                 self.verify_resource_guards()
             cleaned = tuple(item for item in export_ids if item)
-            cleaned_skips = tuple(s.strip() for s in skipped_expressions if s.strip())
+            cleaned_skips = tuple(s.strip() for s in skipped_card_ids if s.strip())
             if cleaned:
                 self._pending_disambiguation_by_scope[chat_scope] = (
                     PendingDisambiguation(
-                        export_ids=cleaned, skipped_expressions=cleaned_skips
+                        export_ids=cleaned, skipped_card_ids=cleaned_skips
                     )
                 )
             else:
