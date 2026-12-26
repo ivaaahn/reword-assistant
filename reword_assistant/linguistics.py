@@ -1521,6 +1521,74 @@ _LEXICON: dict[str, tuple[_LexiconSense, ...]] = {
             part_of_speech=PartOfSpeech.EXPRESSION,
         ),
     ),
+    "can we double-check": (
+        _LexiconSense(
+            sense_key="check_together",
+            study_form="Can we double-check …?",
+            ipa="[k\u0259n wi \u02ccd\u028cb\u0259l \u02c8t\u0283\u025bk]",
+            translation_ru="Можем ещё раз проверить…?",
+            gloss="предложение вместе перепроверить детали",
+            example1_en="Can we double-check the time?",
+            example1_ru="Можем ещё раз проверить время?",
+            example2_en="Can we double-check the address before we leave?",
+            example2_ru="Можем ещё раз проверить адрес перед выездом?",
+            priority=Priority.P1,
+            cefr=CefrLevel.B1,
+            part_of_speech=PartOfSpeech.GRAMMAR,
+            grammar_rule="После double-check назови то, что хочешь перепроверить.",
+        ),
+    ),
+    "do you mean": (
+        _LexiconSense(
+            sense_key="clarify_meaning",
+            study_form="Do you mean …?",
+            ipa="[d\u0259 ju min]",
+            translation_ru="Ты имеешь в виду…?",
+            gloss="уточнение смысла сказанного",
+            example1_en="Do you mean this Friday?",
+            example1_ru="Ты имеешь в виду эту пятницу?",
+            example2_en="Do you mean the hotel we stayed at last year?",
+            example2_ru="Ты про отель, где мы останавливались в прошлом году?",
+            priority=Priority.P1,
+            cefr=CefrLevel.A2,
+            part_of_speech=PartOfSpeech.GRAMMAR,
+            grammar_rule="После mean уточни, что мог иметь в виду собеседник.",
+        ),
+    ),
+    "could you repeat": (
+        _LexiconSense(
+            sense_key="ask_to_repeat",
+            study_form="Could you repeat …?",
+            ipa="[k\u0259d ju r\u026a\u02c8pit]",
+            translation_ru="Можешь повторить…?",
+            gloss="просьба повторить часть сказанного",
+            example1_en="Could you repeat that?",
+            example1_ru="Можешь это повторить?",
+            example2_en="Could you repeat the last part a little more slowly?",
+            example2_ru="Можешь повторить последнюю часть чуть медленнее?",
+            priority=Priority.P1,
+            cefr=CefrLevel.A2,
+            part_of_speech=PartOfSpeech.GRAMMAR,
+            grammar_rule="После repeat уточни, какую часть нужно повторить.",
+        ),
+    ),
+    "what time should we": (
+        _LexiconSense(
+            sense_key="agree_on_time",
+            study_form="What time should we …?",
+            ipa="[w\u028ct ta\u026am \u0283\u0259d wi]",
+            translation_ru="\u0412\u043e сколько нам…?",
+            gloss="согласование времени действия",
+            example1_en="What time should we meet?",
+            example1_ru="\u0412\u043e сколько нам встретиться?",
+            example2_en="What time should we leave to get there by nine?",
+            example2_ru="\u0412\u043e сколько нам выехать, чтобы успеть к девяти?",
+            priority=Priority.P1,
+            cefr=CefrLevel.A2,
+            part_of_speech=PartOfSpeech.GRAMMAR,
+            grammar_rule="После should we используй глагол без to.",
+        ),
+    ),
     "i wish i could": (
         _LexiconSense(
             sense_key="wish_could_regret",
@@ -2180,7 +2248,8 @@ def _disambiguate_sense(
 def _weave_known_vocabulary(
     example2_en: str, example2_ru: str, study_form: str, known_vocabulary: Sequence[str]
 ) -> tuple[str, str]:
-    if not known_vocabulary:
+    # Appending a declarative clause would change the question being practiced.
+    if not known_vocabulary or example2_en.endswith("?"):
         return (example2_en, example2_ru)
 
     study_lower = study_form.lower()

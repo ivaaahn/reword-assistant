@@ -445,6 +445,30 @@ def test_t08_study_forms_grammar_separable_phrasal_and_irregular() -> None:
     assert not validate_card_payload(wish.payload)
 
 
+@pytest.mark.parametrize(
+    "opening",
+    ["Can we double-check", "Do you mean", "Could you repeat", "What time should we"],
+)
+def test_spoken_questions_keep_two_natural_endings(opening: str) -> None:
+    result = prepare_study_card(
+        CardDraftRequest(raw_expression=f"{opening} ...?"),
+        known_vocabulary=("deadline",),
+    )
+    assert result.status is PreparationStatus.READY
+    assert result.metadata is not None
+    assert result.metadata.linguistics.grammar_rule
+    assert result.metadata.linguistics.priority is Priority.P1
+    assert result.payload is not None
+    card = result.payload
+    assert card.study_form == f"{opening} …?"
+    assert not validate_card_payload(card)
+    assert card.example1_en != card.example2_en
+    for example in (card.example1_en, card.example2_en):
+        assert example.startswith(f"{opening} ")
+        assert example.endswith("?")
+        assert "deadline" not in example
+
+
 def test_known_vocabulary_woven_into_example2_and_context_sanitized() -> None:
     res = prepare_study_card(
         CardDraftRequest(

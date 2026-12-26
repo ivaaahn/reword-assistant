@@ -22,10 +22,12 @@ if TYPE_CHECKING:
 FIXED_ZIP_TIMESTAMP: tuple[int, int, int, int, int, int] = (2026, 12, 20, 0, 0, 0)
 
 REQUIRED_PACKAGE_ENTRIES: tuple[str, ...] = (
+    ".codex-plugin/plugin.json",
+    "assets/reword-assistant.svg",
+    "skills/reword-assistant/SKILL.md",
     "plugin/plugin.json",
     "plugin/instructions.md",
     "plugin/schema/sheets_schema.json",
-    "plugin/skills/reword-assistant/SKILL.md",
     "plugin/examples/synthetic-pilot.csv",
 )
 
@@ -41,7 +43,15 @@ OPTIONAL_DOC_ENTRIES: tuple[str, ...] = (
 _POSIX_FILE_MODE_ATTR = 0o644 << 16
 _UNIX_CREATE_SYSTEM = 3
 _EXPECTED_CSV_FIELDS_COUNT = 7
-_SKILL_ENTRY = "plugin/skills/reword-assistant/SKILL.md"
+_MAX_INTERFACE_LABEL_LEN = 30
+_MAX_AUTHOR_NAME_LEN = 120
+_MAX_CAPABILITIES = 20
+_MAX_CAPABILITY_LEN = 120
+_ICON_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".svg")
+_MAX_DEFAULT_PROMPTS = 3
+_MAX_DEFAULT_PROMPT_LEN = 128
+_CODEX_MANIFEST_ENTRY = ".codex-plugin/plugin.json"
+_SKILL_ENTRY = "skills/reword-assistant/SKILL.md"
 _INSTRUCTIONS_ENTRY = "plugin/instructions.md"
 _MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)]+)\)")
 _IGNORED_LINK_SCHEMES: tuple[str, ...] = ("http://", "https://", "mailto:")
@@ -258,6 +268,167 @@ def _validate_manifest(raw_bytes: bytes, entry_set: set[str]) -> list[str]:
         errors.append("plugin/plugin.json 'commands' must be a non-empty array")
 
     errors.extend(_validate_manifest_files(parsed.get("files"), entry_set))
+    return errors
+
+
+def _validate_codex_interface_prompts(prompts: JsonValue) -> list[str]:
+    if prompts is None:
+        return []
+    if isinstance(prompts, str):
+        if not prompts.strip() or len(prompts) > _MAX_DEFAULT_PROMPT_LEN:
+            return [
+                (
+                    f"{_CODEX_MANIFEST_ENTRY} 'interface.defaultPrompt' must be a "
+                    f"non-empty string of at most {_MAX_DEFAULT_PROMPT_LEN} chars"
+                )
+            ]
+        return []
+    if not isinstance(prompts, list) or not (1 <= len(prompts) <= _MAX_DEFAULT_PROMPTS):
+        return [
+            (
+                f"{_CODEX_MANIFEST_ENTRY} 'interface.defaultPrompt' must contain "
+                f"1..{_MAX_DEFAULT_PROMPTS} strings"
+            )
+        ]
+    errors: list[str] = []
+    for idx, item in enumerate(prompts):
+        if (
+            not isinstance(item, str)
+            or not item.strip()
+            or len(item) > _MAX_DEFAULT_PROMPT_LEN
+        ):
+            errors.append(
+                f"{_CODEX_MANIFEST_ENTRY} 'interface.defaultPrompt[{idx}]' must be a "
+                f"non-empty string of at most {_MAX_DEFAULT_PROMPT_LEN} chars"
+            )
+    return errors
+
+
+def _validate_codex_author(author: JsonValue) -> list[str]:
+    if not isinstance(author, dict):
+        return [f"{_CODEX_MANIFEST_ENTRY} 'author' must be a JSON object"]
+    name = author.get("name")
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or len(name) > _MAX_AUTHOR_NAME_LEN
+    ):
+        return [
+            (
+                f"{_CODEX_MANIFEST_ENTRY} 'author.name' must be a non-empty string "
+                f"of at most {_MAX_AUTHOR_NAME_LEN} chars"
+            )
+        ]
+    return []
+
+
+def _validate_codex_interface(interface: JsonValue, entry_set: set[str]) -> list[str]:
+    if not isinstance(interface, dict):
+        return [f"{_CODEX_MANIFEST_ENTRY} 'interface' must be a JSON object"]
+
+    errors: list[str] = []
+    for field, limit in (
+        ("displayName", _MAX_INTERFACE_LABEL_LEN),
+        ("shortDescription", _MAX_INTERFACE_LABEL_LEN),
+        ("developerName", 80),
+        ("longDescription", 4000),
+    ):
+        value = interface.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value) > limit:
+            errors.append(
+                f"{_CODEX_MANIFEST_ENTRY} 'interface.{field}' must be a non-empty "
+                f"string of at most {limit} chars"
+            )
+        elif field == "shortDescription" and ("\n" in value or "\r" in value):
+            errors.append(
+                f"{_CODEX_MANIFEST_ENTRY} 'interface.{field}' must fit on one line"
+            )
+
+    capabilities = interface.get("capabilities")
+    if (
+        not isinstance(capabilities, list)
+        or len(capabilities) > _MAX_CAPABILITIES
+        or any(
+            not isinstance(item, str)
+            or not item.strip()
+            or len(item) > _MAX_CAPABILITY_LEN
+            for item in capabilities
+        )
+    ):
+        errors.append(
+            f"{_CODEX_MANIFEST_ENTRY} 'interface.capabilities' must be an array of "
+            f"up to {_MAX_CAPABILITIES} non-empty strings of at most "
+            f"{_MAX_CAPABILITY_LEN} chars"
+        )
+
+    for field in ("logo", "composerIcon"):
+        path = interface.get(field)
+        if (
+            not isinstance(path, str)
+            or not path.startswith("./")
+            or not path.lower().endswith(_ICON_EXTENSIONS)
+            or path.removeprefix("./") not in entry_set
+        ):
+            errors.append(
+                f"{_CODEX_MANIFEST_ENTRY} 'interface.{field}' must reference "
+                "an image in the archive using a './' path"
+            )
+
+    errors.extend(_validate_codex_interface_prompts(interface.get("defaultPrompt")))
+    return errors
+
+
+def _validate_codex_skills_dir(
+    skills_path: JsonValue, entry_set: set[str]
+) -> list[str]:
+    if not isinstance(skills_path, str) or not skills_path.startswith("./"):
+        return [
+            (
+                f"{_CODEX_MANIFEST_ENTRY} 'skills' must be a relative path "
+                "starting with './'"
+            )
+        ]
+    rel_dir = skills_path.removeprefix("./").rstrip("/")
+    parts = PurePosixPath(rel_dir).parts
+    if not rel_dir or "\\" in rel_dir or ".." in parts:
+        return [f"{_CODEX_MANIFEST_ENTRY} 'skills' path is invalid: {skills_path}"]
+    prefix = f"{rel_dir}/"
+    has_skill = any(
+        entry.startswith(prefix) and entry.endswith("/SKILL.md") for entry in entry_set
+    )
+    if not has_skill:
+        return [
+            (
+                f"{_CODEX_MANIFEST_ENTRY} 'skills' directory '{skills_path}' contains "
+                "no SKILL.md entries in archive"
+            )
+        ]
+    return []
+
+
+def _validate_codex_manifest(raw_bytes: bytes, entry_set: set[str]) -> list[str]:
+    try:
+        parsed = parse_json(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, JsonSyntaxError) as exc:
+        return [f"Invalid {_CODEX_MANIFEST_ENTRY}: {exc}"]
+
+    if not isinstance(parsed, dict):
+        return [f"{_CODEX_MANIFEST_ENTRY} must be a JSON object"]
+
+    errors: list[str] = []
+    if parsed.get("name") != "reword-assistant":
+        errors.append(f"{_CODEX_MANIFEST_ENTRY} 'name' must equal 'reword-assistant'")
+
+    for str_key in ("version", "description"):
+        val = parsed.get(str_key)
+        if not isinstance(val, str) or not val.strip():
+            errors.append(
+                f"{_CODEX_MANIFEST_ENTRY} '{str_key}' must be a non-empty string"
+            )
+
+    errors.extend(_validate_codex_skills_dir(parsed.get("skills"), entry_set))
+    errors.extend(_validate_codex_author(parsed.get("author")))
+    errors.extend(_validate_codex_interface(parsed.get("interface"), entry_set))
     return errors
 
 
@@ -1005,6 +1176,10 @@ def _inspect_zip_archive(zf: zipfile.ZipFile) -> tuple[tuple[str, ...], list[str
         if required not in entry_set
     )
 
+    if _CODEX_MANIFEST_ENTRY in entry_set:
+        errors.extend(
+            _validate_codex_manifest(zf.read(_CODEX_MANIFEST_ENTRY), entry_set)
+        )
     if "plugin/plugin.json" in entry_set:
         errors.extend(_validate_manifest(zf.read("plugin/plugin.json"), entry_set))
     if "plugin/schema/sheets_schema.json" in entry_set:

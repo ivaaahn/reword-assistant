@@ -132,7 +132,7 @@
 
 ## Протокол 4 — Сборка ZIP, обновление и повторное подключение на iPhone (Задача 21, T25)
 
-1. Собрать установочный ZIP из чистой рабочей копии репозитория через [packaging.py](../reword_assistant/packaging.py) (`uv run --locked python -m reword_assistant.packaging ...`, включая `plugin/plugin.json`, `plugin/instructions.md`, `plugin/schema/sheets_schema.json`, `plugin/skills/reword-assistant/SKILL.md`, `plugin/examples/synthetic-pilot.csv`) и убедиться в успешной строгой проверке YAML-метаданных и детерминированного архива.
+1. Собрать установочный ZIP из чистой рабочей копии репозитория через [packaging.py](../reword_assistant/packaging.py) (`uv run --locked python -m reword_assistant.packaging ...`, включая `.codex-plugin/plugin.json`, `skills/reword-assistant/SKILL.md`, `plugin/plugin.json`, `plugin/instructions.md`, `plugin/schema/sheets_schema.json`, `plugin/examples/synthetic-pilot.csv`) и убедиться в успешной строгой проверке YAML-метаданных и детерминированного архива.
 2. Перед установкой проверить содержимое ZIP: убедиться в полном отсутствии личной лексики, реальных SQLite-снимков, файлов с личного Диска, переписок и секретов.
 3. Подготовить синтетическую рабочую область в состоянии с непустой очередью (минимум 2 карточки, одна с редакцией `> 1`), историей выгрузок/подтверждений, решениями в `Review` (`approved` и `rejected`) и записью в `Ignored`.
 4. На iPhone установить обновлённый ZIP поверх предыдущей версии (или повторно подключить плагин) и выполнить `Настрой ReWord` и `Покажи статус`.

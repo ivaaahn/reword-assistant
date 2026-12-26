@@ -49,16 +49,13 @@ MIN_REVIEW_PAGE_SIZE = 5
 MAX_REVIEW_PAGE_SIZE = 10
 
 WORK_CALL_CORE_VOCABULARY: tuple[str, ...] = (
+    "Can we double-check …?",
+    "Do you mean …?",
+    "Could you repeat …?",
+    "What time should we …?",
+    "to double-check",
     "to follow up on",
     "to align on",
-    "to walk someone through something",
-    "to push back a meeting",
-    "to double-check",
-    "to wrap up",
-    "to escalate",
-    "to flag an issue",
-    "to circle back",
-    "to take into account",
 )
 
 _HASH_PREFIX_LEN = 16

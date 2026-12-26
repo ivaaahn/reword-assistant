@@ -1,6 +1,6 @@
 {
   "name": "reword-assistant",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "schema_version": "1.0.0",
   "description": "Личный плагин для подготовки учебных карточек ReWord на американском английском, ведения единой очереди в Google Sheets и выгрузки накопительного ReWord.csv на Google Drive.",
   "targets": [
@@ -26,7 +26,6 @@
   "files": {
     "instructions": "instructions.md",
     "schema": "schema/sheets_schema.json",
-    "skill": "skills/reword-assistant/SKILL.md",
     "example_csv": "examples/synthetic-pilot.csv"
   },
   "commands": [

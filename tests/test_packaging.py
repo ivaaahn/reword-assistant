@@ -12,6 +12,7 @@ import reword_assistant.packaging as packaging_module
 from reword_assistant.csv_codec import parse_cards
 from reword_assistant.json_codec import (
     JsonSyntaxError,
+    JsonValue,
     expect_array,
     expect_int,
     expect_object,
@@ -827,7 +828,7 @@ def test_verify_package_zip_rejects_invalid_skill_markdown(
         clean_zip,
         tmp_path / "bad-skill.zip",
         replace_entries={
-            "plugin/skills/reword-assistant/SKILL.md": skill_text.encode("utf-8")
+            "skills/reword-assistant/SKILL.md": skill_text.encode("utf-8")
         },
     )
 
@@ -846,7 +847,7 @@ def test_verify_package_zip_rejects_invalid_skill_markdown(
             'description: "ReWord — test: double-quoted with \\"escapes\\"\\nok"\n'
             "---\n\n"
             "# ReWord Assistant\n\n"
-            "See [`plugin.json`](../../plugin.json) and "
+            "See [`plugin.json`](../../plugin/plugin.json) and "
             "[site](https://example.com) and [section](#top).\n"
         ),
         (
@@ -885,7 +886,7 @@ def test_verify_package_zip_accepts_valid_yaml_frontmatter_variants(
         clean_zip,
         tmp_path / "valid-skill.zip",
         replace_entries={
-            "plugin/skills/reword-assistant/SKILL.md": skill_text.encode("utf-8")
+            "skills/reword-assistant/SKILL.md": skill_text.encode("utf-8")
         },
     )
 
@@ -899,7 +900,7 @@ def test_verify_package_zip_accepts_valid_yaml_frontmatter_variants(
     ("target_entry", "broken_link", "expected_fragment"),
     [
         (
-            "plugin/skills/reword-assistant/SKILL.md",
+            "skills/reword-assistant/SKILL.md",
             "[missing](../../does-not-exist.md#anchor)",
             "broken markdown link",
         ),
@@ -1013,5 +1014,86 @@ def test_real_repo_root_build_and_verify_passes_all_content_checks(
 
     assert report.verification.valid is True
     assert not report.verification.errors
-    assert "plugin/skills/reword-assistant/SKILL.md" in report.entries
+    assert ".codex-plugin/plugin.json" in report.entries
+    assert "skills/reword-assistant/SKILL.md" in report.entries
     assert "plugin/instructions.md" in report.entries
+
+
+def test_verify_package_zip_validates_codex_plugin_manifest(tmp_path: Path) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+
+    missing_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "missing-codex-manifest.zip",
+        drop=frozenset({".codex-plugin/plugin.json"}),
+    )
+    res_missing = verify_package_zip(missing_zip)
+    assert res_missing.valid is False
+    assert any(".codex-plugin/plugin.json" in err for err in res_missing.errors)
+
+    bad_manifest_payload: dict[str, object] = {
+        "name": "reword-assistant",
+        "version": "1.0.0",
+        "description": "Valid description",
+        "skills": "skills/",
+        "interface": {"displayName": "ReWord Assistant", "shortDescription": "A" * 31},
+    }
+    bad_manifest = json.dumps(bad_manifest_payload).encode("utf-8")
+    bad_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "bad-codex-manifest.zip",
+        replace_entries={".codex-plugin/plugin.json": bad_manifest},
+    )
+    res_bad = verify_package_zip(bad_zip)
+    assert res_bad.valid is False
+    assert any("'skills'" in err for err in res_bad.errors)
+    assert any("shortDescription" in err for err in res_bad.errors)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("author", None),
+        ("author", "developer"),
+        ("author.name", None),
+        ("author.name", " \t"),
+        ("author.name", 42),
+        ("author.name", "A" * 121),
+        ("interface.developerName", None),
+        ("interface.developerName", ""),
+        ("interface.developerName", " \t\n"),
+        ("interface.developerName", 42),
+        ("interface.longDescription", None),
+        ("interface.capabilities", None),
+        ("interface.capabilities", [42]),
+        ("interface.logo", None),
+        ("interface.logo", "./assets/missing.svg"),
+        ("interface.composerIcon", None),
+        ("interface.composerIcon", "./README.md"),
+    ],
+)
+def test_verify_package_zip_requires_codex_metadata(
+    tmp_path: Path, field: str, value: JsonValue
+) -> None:
+    clean_zip = tmp_path / "clean.zip"
+    build_plugin_zip(_REPO_ROOT, clean_zip)
+    entry = ".codex-plugin/plugin.json"
+    with zipfile.ZipFile(clean_zip) as archive:
+        manifest = expect_object(parse_json(archive.read(entry).decode("utf-8")))
+    parent, _, key = field.rpartition(".")
+    target = expect_object(manifest[parent]) if parent else manifest
+    if value is None:
+        target.pop(key, None)
+    else:
+        target[key] = value
+    bad_zip = _rewrite_zip_with_edits(
+        clean_zip,
+        tmp_path / "bad-metadata.zip",
+        replace_entries={entry: json.dumps(manifest, ensure_ascii=False).encode()},
+    )
+
+    verification = verify_package_zip(bad_zip)
+
+    assert not verification.valid
+    assert any(field in err for err in verification.errors)

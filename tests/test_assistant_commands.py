@@ -429,6 +429,24 @@ def test_t03_t08_add_expression_clarification_p4_typo_and_grammar() -> None:
     assert len(parse_cards(backend.read_csv())) == _THREE
 
 
+def test_spoken_template_keeps_verb_and_deduplicates_repeat() -> None:
+    backend, assistant = _new_assistant()
+    for expression in (
+        "to double-check",
+        "Can we double-check …?",
+        "Can we double-check ...?",
+    ):
+        result = assistant.add_expression(
+            CardDraftRequest(raw_expression=expression), now=_NOW
+        )
+        assert result.card is not None
+    cards = parse_cards(backend.read_csv())
+    assert [card.study_form for card in cards] == [
+        "to double-check",
+        "Can we double-check …?",
+    ]
+
+
 def test_t06_spelling_pos_and_multi_sense_deduplication() -> None:
     _, assistant = _new_assistant()
 

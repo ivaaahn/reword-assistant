@@ -41,7 +41,9 @@ make check
 
 Тесты на синтетических данных (`tests/`) проверяют контракт CSV, шлюз хранилища и сбои, лингвистику и дедупликацию, read-only SQLite-снимки, ревизию, аналитику, сборку ZIP и приёмочные сценарии T01–T25. Для проверки поведения ReWord и живых клиентов нужен ручной прогон на iPhone по [протоколу](docs/iphone-verification.md).
 
-Воспроизводимая сборка и проверка ZIP-пакета плагина:
+Для установки плагина используется манифест `.codex-plugin/plugin.json`. Укажи имя или псевдоним разработчика в двух полях — `author.name` и `interface.developerName`. Для `interface.logo` и `interface.composerIcon` используется одна квадратная иконка из `assets/`. Сборка и проверка ZIP проверяют оба имени и наличие файлов иконок в архиве.
+
+Чтобы собрать и проверить ZIP-пакет, выполни команды ниже.
 
 ```sh
 uv run --locked python3 -m reword_assistant.packaging build --repo-root . --output dist/reword-assistant.zip

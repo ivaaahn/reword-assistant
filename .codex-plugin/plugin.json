@@ -1,0 +1,27 @@
+{
+  "name": "reword-assistant",
+  "version": "1.1.0",
+  "description": "Личный плагин для подготовки учебных карточек ReWord на американском английском, ведения единой очереди в Google Sheets и выгрузки накопительного ReWord.csv на Google Drive.",
+  "author": {
+    "name": "ivaaahn"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "ReWord Assistant",
+    "developerName": "ivaaahn",
+    "logo": "./assets/reword-assistant.svg",
+    "composerIcon": "./assets/reword-assistant.svg",
+    "shortDescription": "Карточки ReWord и CSV-очередь",
+    "longDescription": "Персональный помощник для сбора английских слов и выражений из чатов, проверки совпадений по снимку ReWord, ведения общей очереди в Google Sheets и выгрузки единого ReWord.csv на Google Drive.",
+    "category": "Productivity",
+    "capabilities": [
+      "Interactive",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Настрой ReWord",
+      "Добавь в ReWord: to follow up on",
+      "Что в очереди?"
+    ]
+  }
+}

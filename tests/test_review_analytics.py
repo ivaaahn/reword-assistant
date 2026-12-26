@@ -844,6 +844,17 @@ def test_compute_oxford_coverage_deduplicates_and_has_cefr_disclaimer() -> None:
     assert "cefr" in cov.disclaimer.lower()
 
 
+def test_spoken_template_already_studied_is_not_a_gap() -> None:
+    question = _make_card(
+        "question",
+        replace(_BASE_PAYLOAD, study_form="Can we double-check ...?"),
+        activity=(1, NOW),
+    )
+    report = build_recommendations(_make_snapshot((question,)), now=NOW)
+    assert "Can we double-check …?" not in report.work_call_gaps
+    assert "to double-check" in report.work_call_gaps
+
+
 def test_build_recommendations_prioritizes_stale_and_computes_gaps() -> None:
     stale_p2 = _make_card(
         "c-p2",
@@ -895,6 +906,7 @@ def test_build_recommendations_prioritizes_stale_and_computes_gaps() -> None:
     assert [item.item_id for item in report.due_for_review] == ["c-p1", "c-p2"]
     assert [item.item_id for item in report.low_priority_cards] == ["c-p4"]
     assert report.low_priority_cards[0].study_priority is Priority.P4
+    assert report.work_call_gaps[0] == "Can we double-check …?"
     assert "to double-check" not in report.work_call_gaps
     assert "to follow up on" not in report.work_call_gaps
     assert "to align on" in report.work_call_gaps
