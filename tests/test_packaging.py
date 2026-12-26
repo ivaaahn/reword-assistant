@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 import reword_assistant.packaging as packaging_module
-from reword_assistant.csv_codec import parse_cards
+from reword_assistant.csv_codec import CSV_FIELD_COUNT, parse_cards
 from reword_assistant.json_codec import (
     JsonSyntaxError,
     JsonValue,
@@ -1017,6 +1017,40 @@ def test_real_repo_root_build_and_verify_passes_all_content_checks(
     assert ".codex-plugin/plugin.json" in report.entries
     assert "skills/reword-assistant/SKILL.md" in report.entries
     assert "plugin/instructions.md" in report.entries
+
+
+def test_plugin_routes_study_goals_without_changing_import_format(
+    tmp_path: Path,
+) -> None:
+    bundle = tmp_path / "reword-assistant.zip"
+    build_plugin_zip(_REPO_ROOT, bundle)
+    with zipfile.ZipFile(bundle) as archive:
+
+        def read_text(name: str) -> str:
+            return archive.read(name).decode("utf-8")
+
+        codex = expect_object(parse_json(read_text(".codex-plugin/plugin.json")))
+        plugin = expect_object(parse_json(read_text("plugin/plugin.json")))
+        schema = expect_object(
+            parse_json(read_text("plugin/schema/sheets_schema.json"))
+        )
+        assert codex["version"] == plugin["version"]
+        assert plugin["schema_version"] == schema["schema_version"]
+        assert plugin["study_goals"] == {"active": "GPT", "passive": "Свои слова"}
+        assert expect_object(schema["csv_contract"])["fields_count"] == CSV_FIELD_COUNT
+
+        for entry in ("skills/reword-assistant/SKILL.md", "plugin/instructions.md"):
+            instructions = read_text(entry)
+            assert "study_goal" in instructions
+            assert "notes_meta_json" in instructions
+            for goal, category in expect_object(plugin["study_goals"]).items():
+                assert f"`{goal}`" in instructions
+                assert expect_str(category) in instructions
+        exports = read_text("plugin/instructions.md")
+        assert "ReWord-GPT-" in exports
+        assert "ReWord-Own-" in exports
+        assert "export_id" in exports
+        assert "card_revision" in exports
 
 
 def test_verify_package_zip_validates_codex_plugin_manifest(tmp_path: Path) -> None:
